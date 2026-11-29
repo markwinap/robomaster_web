@@ -117,6 +117,15 @@ export function robotModeGet(): Cmd {
   return { cmdSet: CMD_SET.RM, cmdId: 0x47, payload: new Uint8Array(0) };
 }
 
+/**
+ * 3f/19 RM_WORK_MODE_SET (chassis host) — the FC silently drops 3f/20/21 drive
+ * frames unless the chassis is in SDK work mode (1). gen-A rm_ctrl.py:355.
+ */
+export function chassisWorkMode(mode: 0 | 1 | 2 | 3): Cmd {
+  // 0 fpv, 1 sdk, 2 chassis-only, 3 goggles
+  return { cmdSet: CMD_SET.RM, cmdId: 0x19, receiver: PACKID.chassis, payload: new W().u8(mode).build() };
+}
+
 // --------------------------------------------------------------- chassis ----
 
 /**
@@ -127,6 +136,7 @@ export function driveSpeed(x: number, y: number, zDegPerSec: number): Cmd {
   return {
     cmdSet: CMD_SET.RM,
     cmdId: 0x21,
+    receiver: PACKID.chassis, // gen-A rm_module.py:94 — FC dispatches by receiver byte
     payload: new W().f32(clamp(x, -3.5, 3.5)).f32(clamp(y, -3.5, 3.5)).f32(clamp(zDegPerSec, -600, 600)).build(),
   };
 }
@@ -140,6 +150,7 @@ export function wheelSpeed(w1: number, w2: number, w3: number, w4: number): Cmd 
   return {
     cmdSet: CMD_SET.RM,
     cmdId: 0x20,
+    receiver: PACKID.chassis,
     payload: new W().i16(c(w1)).i16(-c(w2)).i16(-c(w3)).i16(c(w4)).build(),
   };
 }
@@ -162,6 +173,7 @@ export function chassisMove(actionId: number, opts: {
   return {
     cmdSet: CMD_SET.RM,
     cmdId: 0x25,
+    receiver: PACKID.chassis,
     payload: new W()
       .u8(actionId)
       .u8(ctrl)
@@ -187,6 +199,7 @@ export function gimbalSpeed(yaw: number, roll: number, pitch: number): Cmd {
   return {
     cmdSet: CMD_SET.GIMBAL,
     cmdId: 0x0c,
+    receiver: PACKID.gimbal,
     payload: new W().i16(c(yaw)).i16(c(roll)).i16(c(pitch)).u8(0xdc).u8(0).build(),
   };
 }
@@ -196,6 +209,7 @@ export function gimbalSuspend(suspend: boolean): Cmd {
   return {
     cmdSet: CMD_SET.GIMBAL,
     cmdId: 0x0d,
+    receiver: PACKID.gimbal,
     payload: new W().u16(suspend ? 0x2ab5 : 0x7ef2).build(),
   };
 }
@@ -210,12 +224,15 @@ export function gimbalGoto(actionId: number, opts: {
   if (opts.yaw !== undefined) valid |= 0b001;
   if (opts.roll !== undefined) valid |= 0b010;
   if (opts.pitch !== undefined) valid |= 0b100;
-  const coordinate = opts.relative ? 1 : 0; // 0 NED absolute, 1 CUR relative
+  // coordinate: SDK moveto uses 4 (YCPN), move uses 1 (CUR). 0 (NED) decodes
+  // as "fixed" on the robot — gimbal won't move (NOTES/13 §7.1).
+  const coordinate = opts.relative ? 1 : 4;
   const spd = Math.round(clamp(opts.speed ?? 60, 0, 540));
   const ctrl = (opts.cancel ? 1 : 0) | (pushFreqField(opts.pushHz ?? 5) << 2);
   return {
     cmdSet: CMD_SET.RM,
     cmdId: 0xb0,
+    receiver: PACKID.gimbal,
     payload: new W()
       .u8(actionId)
       .u8(ctrl)
@@ -236,6 +253,7 @@ export function gimbalRecenter(actionId: number, speed = 60, cancel = false): Cm
   return {
     cmdSet: CMD_SET.RM,
     cmdId: 0xb2,
+    receiver: PACKID.gimbal,
     payload: new W()
       .u8(actionId).u8(ctrl).u8(0b111)
       .u16(spd).u16(spd).u16(spd)
@@ -250,6 +268,7 @@ export function fire(type: 'gel' | 'ir', times: number): Cmd {
   return {
     cmdSet: CMD_SET.RM,
     cmdId: 0x51,
+    receiver: PACKID.blaster, // gun host — rm_module.py:338
     payload: new W().u8(((type === 'ir' ? 1 : 0) << 4) | (clamp(Math.round(times), 1, 15) & 0x0f)).build(),
   };
 }

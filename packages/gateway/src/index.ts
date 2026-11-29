@@ -16,6 +16,9 @@ function arg(name: string, dflt: string): string {
   const i = process.argv.indexOf(`--${name}`);
   return i >= 0 && process.argv[i + 1] ? process.argv[i + 1]! : dflt;
 }
+function flag(name: string): boolean {
+  return process.argv.includes(`--${name}`);
+}
 
 const connWord = arg('conn', 'ap');
 const connection: 0 | 1 | 2 = connWord === 'sta' ? 1 : connWord === 'rndis' ? 2 : 0;
@@ -28,6 +31,7 @@ startGateway({
   clientPort: Number(arg('udp-port', '10333')),
   wsPort: Number(arg('ws-port', '8080')),
   webDist: path.resolve(here, arg('web', '../../web/dist')),
+  noMedia: flag('no-media'),
 });
 
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {

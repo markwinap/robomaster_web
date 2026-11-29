@@ -101,7 +101,7 @@ test('3f/b0 gimbal goto: valid bits + coordinate<<3, angles at 0.1deg', () => {
   const p = cmd.gimbalGoto(7, { yaw: -30, pitch: 10, speed: 120 }).payload;
   assert.equal(p.length, 17);
   assert.equal(p[0], 7);
-  assert.equal(p[2], 0b101); // yaw+pitch valid, absolute
+  assert.equal(p[2], 0b101 | (4 << 3)); // yaw+pitch valid, coordinate YCPN=4 (SDK moveto)
   const i = new Int16Array(p.buffer.slice(3, 9));
   assert.deepEqual([...i], [-300, 0, 100]);
   const spd = new Uint16Array(p.buffer.slice(11, 17));

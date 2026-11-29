@@ -11,9 +11,9 @@
   "scripts": {
     "build": "npm run build -w @rmw/core && npm run build -w @rmw/gateway && npm run build -w @rmw/web",
     "test": "npm run test -w @rmw/core && npm run test -w @rmw/gateway",
-    "dev:gateway": "npm run dev -w @rmw/gateway",
+    "dev:gateway": "npm run dev -w @rmw/gateway --",
     "dev:web": "npm run dev -w @rmw/web",
     "mock": "npm run mock -w @rmw/gateway",
-    "start": "npm run start -w @rmw/gateway"
+    "start": "npm run start -w @rmw/gateway --"
   }
 }

@@ -51,19 +51,34 @@ Dev mode with HMR: `npm run dev:web` (Vite on :5173, proxies `/ws` to :8080).
 
 ## Connect to a real S1
 
-1. Charge the robot, power on. Connect your computer to it:
-   - **WiFi AP mode** (robot's own hotspot): `--robot 192.168.2.1 --conn ap`
-   - **USB / RNDIS** (recommended, lowest latency): plug the robot via USB,
-     interface `rndis0` gets 192.168.42.x →
-     `--robot 192.168.42.2 --conn rndis`
-   - **STA mode** (robot joined to your WiFi): discover it via the UDP 40927
-     SN broadcast, then `--robot <ip> --conn sta`
-2. Make sure no DJI app is connected — the SDK slot is exclusive.
-3. `npm run start -- --robot 192.168.2.1` then open `http://localhost:8080`.
+**Verified on firmware 00.06.0521 (STA mode).** That firmware exposes DUML *only*
+on the robot's internal message bus — it binds no network SDK ports at all (no
+UDP 20020/30030, no TCP 40921/40922; confirmed via `/proc/net/udp` on the device,
+and enabling SDK mode opens nothing). So on this firmware:
 
-The gateway re-dials with backoff, keeps a 1 Hz heartbeat, and re-arms the
-video stream after disconnects, so the robot can reboot without restarting
-anything.
+1. SSH in as root (debug firmware allows it) and start the bus bridge, which
+   exposes UDP 20020/30030 on the LAN and relays frames to the bus:
+   ```sh
+   tools/deploy-bridge.sh 192.168.1.172   # pushes tools/duml_bus_bridge.py, daemonizes it
+   ```
+2. Start the gateway with `--no-media` (this firmware has no video/audio
+   service — the portal's camera panel is disabled):
+   ```sh
+   npm run start -- --robot 192.168.1.172 --conn sta --no-media
+   ```
+3. Open `http://localhost:8080`. Drive, gimbal (goto + velocity), shooter,
+   LEDs and telemetry are hardware-verified; see the gotchas below.
+
+On firmware that *does* run the network SDK service (or against the DJI sim),
+skip the bridge and connect directly:
+
+- **WiFi AP mode** (robot's own hotspot): `--robot 192.168.2.1 --conn ap`
+- **USB / RNDIS**: interface gets 192.168.42.x → `--robot 192.168.42.2 --conn rndis`
+- **STA mode**: discover via UDP 40927 SN broadcast, then `--robot <ip> --conn sta`
+
+Make sure no DJI app is connected — the SDK slot is exclusive. The gateway
+re-dials with backoff, keeps a 1 Hz heartbeat, and re-arms subscriptions after
+disconnects, so the robot can reboot without restarting anything.
 
 ## Controls
 
@@ -123,7 +138,15 @@ packages/web       Vite + vanilla TS portal. WebCodecs pipeline, Web Audio,
   `msg_id` only (they re-echo the subscribe's seq)
 - `3f/21` z-axis is **deg/s**, not m/s; `3f/20` negates wheels 2/3 on the wire
 - `3f/25` speed caps are affine: `vel = int(160v − 70)`, `agl = int(10w)`
-- gimbal angles in `3f/b0` are 0.1° units with a valid-bit mask
+- gimbal angles in `3f/b0` are 0.1° units with a valid-bit mask; absolute
+  `moveto` uses `coordinate=4` (YCPN) — `0` (NED) decodes as "fixed" and the
+  turret won't move
+- **the receiver byte is the FC's dispatcher**: chassis cmds → host 306, gimbal
+  → 400, gun → 2300; only proxy/LED/tank cmds belong to 900. Wrong receiver
+  gets a 1-byte ack `0xe0` (INVALID_CMD) — on the network path the proxy papers
+  over this, on the bus path you must get it right
+- **drive is silently ignored until the chassis is in SDK work mode** — the
+  gateway sends `3f/19 = 1` (receiver 306) at connect
 - TOF distance is the only **big-endian** field in the protocol
 - video: `3f/d2` arms exactly one TCP accept on 40921 — command first, then
   connect, and re-arm after every disconnect
@@ -131,6 +154,9 @@ packages/web       Vite + vanilla TS portal. WebCodecs pipeline, Web Audio,
 
 ## Status
 
-Works end-to-end against the mock robot (CI-verified: `npm test`). Against
-hardware the code follows the live-verified spec; first-contact checklist is
-in the research repo's `NOTES/13_wire_driver_guide.md`.
+Works end-to-end against the mock robot (`npm test`) **and against a real S1**
+(fw 00.06.0521, STA): handshake, telemetry (attitude/velocity/gimbal/ESC/
+battery/TOF), drive, gimbal goto + velocity + recenter, LEDs — all verified on
+hardware through the bus bridge. Video is unavailable on that firmware (no
+media service); the portal runs with `--no-media`. The shooter command path is
+wired (receiver 2300) but was not fired during testing.

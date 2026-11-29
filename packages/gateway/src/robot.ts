@@ -23,6 +23,9 @@ export interface RobotLinkOptions {
   /** 0 WiFi AP, 1 WiFi STA, 2 RNDIS */
   connection: 0 | 1 | 2;
   subscriptions?: Partial<Record<duml.SubjectName, number>>;
+  /** firmware without the network media service (TCP 40921/40922 never bound):
+   *  skip 3f/d2 arming and the TCP dial entirely */
+  noMedia?: boolean;
 }
 
 export const DEFAULT_SUBSCRIPTIONS: Partial<Record<duml.SubjectName, number>> = {
@@ -119,6 +122,16 @@ export class RobotLink extends EventEmitter {
     const sdk = await this.request(duml.sdkMode(true));
     if (sdk.payload[0] !== 0) throw new Error(`3f/d1 retcode ${sdk.payload[0]}`);
     this.state.sdkMode = true;
+
+    // [4b] chassis SDK work mode — the FC ignores drive frames otherwise.
+    // On the bus this is 3f/19 to the chassis host (gen-A rm_ctrl.py:355);
+    // over the network proxy 3f/46 covers it, so only warn on failure.
+    try {
+      const wm = await this.request(duml.chassisWorkMode(1));
+      if (wm.payload[0] !== 0) this.log('warn', `3f/19 work mode retcode ${wm.payload[0]}`);
+    } catch (e) {
+      this.log('warn', `3f/19 work mode: ${(e as Error).message}`);
+    }
 
     // identity (best effort)
     await this.readIdentity().catch(() => undefined);
@@ -327,6 +340,10 @@ export class RobotLink extends EventEmitter {
    * accept per command, and re-arms only after the disconnect + new command.
    */
   startVideo(res: 0 | 1 | 2 = 0): void {
+    if (this.opts.noMedia) {
+      this.log('warn', 'video requested but this firmware has no media service (--no-media)');
+      return;
+    }
     this.wantVideo = true;
     this.videoRes = res;
     void this.armStream('video');
@@ -342,6 +359,7 @@ export class RobotLink extends EventEmitter {
   }
 
   startAudio(): void {
+    if (this.opts.noMedia) return;
     this.wantAudio = true;
     void this.armStream('audio');
   }
