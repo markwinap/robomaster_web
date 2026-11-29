@@ -1,0 +1,43 @@
+/**
+ * DUML addressing — NOTES/14_raw_protocol_spec.md §3.
+ *
+ *   packid = (module & 0x1f) | ((instance << 5) & 0xe0)
+ *   host id (label, decimal, humans only) = module*100 + instance
+ */
+export function host2byte(module: number, instance: number): number {
+  return (module & 0x1f) | ((instance << 5) & 0xe0);
+}
+
+export function byte2host(packid: number): { module: number; instance: number } {
+  return { module: packid & 0x1f, instance: (packid >>> 5) & 0x7 };
+}
+
+/** The SDK client occupies host 906 → packid 0xc9. */
+export const CLIENT_PACKID = host2byte(9, 6); // 0xc9
+/** hdvt / air unit — the default command receiver, host 900 → packid 0x09. */
+export const TARGET_PACKID = host2byte(9, 0); // 0x09
+
+export const PACKID = {
+  camera: host2byte(1, 0), // 0x01
+  chassis: host2byte(3, 6), // 0xc3
+  gimbal: host2byte(4, 0), // 0x04
+  fc: host2byte(8, 1), // 0x28
+  battery: host2byte(11, 0), // 0x0b
+  vision: host2byte(17, 7), // 0xf1
+  gripper: host2byte(27, 1), // 0x3b
+  arm: host2byte(27, 2), // 0x5b
+  blaster: host2byte(23, 0), // 0x17
+  servo: (id: number) => host2byte(25, id),
+  sensorAdapter: (id: number) => host2byte(22, id),
+} as const;
+
+/** cmdsets — §4. */
+export const CMD_SET = {
+  COMMON: 0x00,
+  CAMERA: 0x02,
+  GIMBAL: 0x04,
+  VISION: 0x0a,
+  ARM_SUB: 0x33,
+  RM: 0x3f,
+  VBUS: 0x48,
+} as const;

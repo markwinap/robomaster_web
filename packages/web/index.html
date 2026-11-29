@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RoboMaster Web Portal</title>
+</head>
+<body>
+  <header id="topbar">
+    <span class="brand">RoboMaster <b>Web Portal</b></span>
+    <span id="gw-status" class="pill off">gateway</span>
+    <span id="robot-status" class="pill off">robot</span>
+    <span id="robot-id"></span>
+    <span class="spacer"></span>
+    <label class="mode-label">mode
+      <select id="mode-select">
+        <option value="0">free</option>
+        <option value="1">gimbal lead</option>
+        <option value="2">chassis lead</option>
+      </select>
+    </label>
+    <span id="battery" class="pill">—</span>
+    <button id="estop" class="danger">E-STOP</button>
+  </header>
+
+  <main id="layout">
+    <section id="video-panel">
+      <canvas id="video" width="1280" height="720"></canvas>
+      <div id="hud"></div>
+      <div id="video-bar">
+        <button id="video-toggle">start video</button>
+        <select id="video-res">
+          <option value="720p">720p</option>
+          <option value="540p">540p</option>
+          <option value="360p">360p</option>
+        </select>
+        <button id="audio-toggle">audio</button>
+        <button id="photo-btn">photo</button>
+        <span id="fps"></span>
+        <span class="spacer"></span>
+        <span class="hint">drag on video = turret · wheel = zoom</span>
+      </div>
+    </section>
+
+    <aside id="controls">
+      <div class="panel" id="drive-panel">
+        <h2>Drive <span class="sub">WASD move · Q/E rotate · Shift boost</span></h2>
+        <div class="readout" id="drive-readout">0.00 · 0.00 m/s · 0 °/s</div>
+        <label>speed limit <input id="speed-limit" type="range" min="0.3" max="3.5" step="0.1" value="1.5" /></label>
+        <div class="btn-row">
+          <button data-act="stop" class="danger">stop</button>
+        </div>
+      </div>
+
+      <div class="panel" id="turret-panel">
+        <h2>Turret <span class="sub">arrows = yaw/pitch speed</span></h2>
+        <div class="readout" id="gimbal-readout">yaw — · pitch —</div>
+        <div class="btn-row">
+          <button data-act="recenter">recenter</button>
+          <button id="suspend-toggle">suspend</button>
+        </div>
+        <div class="btn-row">
+          <button data-goto="0,0">look fwd</button>
+          <button data-goto="-90,0">look left</button>
+          <button data-goto="90,0">look right</button>
+          <button data-goto="0,-15">look down</button>
+        </div>
+      </div>
+
+      <div class="panel" id="shooter-panel">
+        <h2>Shooter</h2>
+        <div class="btn-row">
+          <button id="fire-gel" class="fire">FIRE gel <kbd>space</kbd></button>
+          <button id="fire-ir">IR</button>
+          <label>×<input id="fire-times" type="number" min="1" max="15" value="1" /></label>
+        </div>
+        <div class="btn-row">
+          <label>gun led <input id="gun-color" type="color" value="#ff3333" /></label>
+          <button data-act="gun-led">apply</button>
+        </div>
+      </div>
+
+      <div class="panel" id="led-panel">
+        <h2>Chassis LEDs</h2>
+        <div class="btn-row">
+          <label>color <input id="led-color" type="color" value="#33aaff" /></label>
+          <select id="led-effect">
+            <option value="1">on</option>
+            <option value="2">pulse</option>
+            <option value="3">flash</option>
+            <option value="4">breath</option>
+            <option value="5">scroll</option>
+            <option value="0">off</option>
+          </select>
+          <button data-act="led">apply</button>
+        </div>
+      </div>
+
+      <div class="panel" id="sensors-panel">
+        <h2>Sensors</h2>
+        <div class="readout" id="tof-readout">TOF —</div>
+        <div class="readout" id="attitude-readout">attitude —</div>
+      </div>
+
+      <div class="panel" id="log-panel">
+        <h2>Log</h2>
+        <pre id="log"></pre>
+      </div>
+    </aside>
+  </main>
+
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

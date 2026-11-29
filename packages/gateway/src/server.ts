@@ -1,0 +1,180 @@
+/**
+ * Gateway server: WebSocket ↔ DUML bridge + static hosting of the built portal.
+ *
+ * Wire protocol (browser ⇄ gateway):
+ *   text   frames = JSON. client→gateway: {t:"cmd", c:<name>, ...args}
+ *                     gateway→client: {t:"state"|"telemetry"|"log"|"action"|"result", ...}
+ *   binary frames = media, 1-byte tag: 0x00 = H.264 Annex-B chunk, 0x01 = audio s16 PCM
+ */
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { WebSocketServer, WebSocket } from 'ws';
+import { RobotLink, type RobotLinkOptions } from './robot.ts';
+
+export interface GatewayOptions extends RobotLinkOptions {
+  wsPort: number;
+  webDist?: string; // directory of built static assets, served at /
+}
+
+const MIME: Record<string, string> = {
+  '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon',
+  '.json': 'application/json', '.wasm': 'application/wasm', '.woff2': 'font/woff2',
+};
+
+export function startGateway(opts: GatewayOptions) {
+  const link = new RobotLink(opts);
+
+  // ---------------------------------------------------------- static -------
+  const server = http.createServer((req, res) => {
+    const dist = opts.webDist;
+    if (!dist || !fs.existsSync(dist)) {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('robomaster-web gateway. Build packages/web and pass --web, or use `npm run dev:web`.');
+      return;
+    }
+    let p = decodeURIComponent((req.url ?? '/').split('?')[0]!);
+    if (p === '/') p = '/index.html';
+    const file = path.join(dist, path.normalize(p));
+    if (!file.startsWith(dist) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+      const fallback = path.join(dist, 'index.html');
+      if (fs.existsSync(fallback)) {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        fs.createReadStream(fallback).pipe(res);
+      } else {
+        res.writeHead(404); res.end('not found');
+      }
+      return;
+    }
+    res.writeHead(200, { 'content-type': MIME[path.extname(file)] ?? 'application/octet-stream' });
+    fs.createReadStream(file).pipe(res);
+  });
+
+  // ------------------------------------------------------------ websocket --
+  const wss = new WebSocketServer({ server, path: '/ws' });
+  const clients = new Set<WebSocket>();
+
+  const sendJson = (ws: WebSocket, o: unknown) => {
+    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(o));
+  };
+  const broadcastJson = (o: unknown) => {
+    const s = JSON.stringify(o);
+    for (const ws of clients) if (ws.readyState === WebSocket.OPEN) ws.send(s);
+  };
+  const broadcastBinary = (tag: number, data: Buffer) => {
+    const buf = Buffer.allocUnsafe(data.length + 1);
+    buf[0] = tag;
+    buf.set(data, 1);
+    for (const ws of clients) if (ws.readyState === WebSocket.OPEN) ws.send(buf);
+  };
+
+  link.on('telemetry', (t) => broadcastJson({ t: 'telemetry', ...t }));
+  link.on('state', (s) => broadcastJson({ t: 'state', ...s }));
+  link.on('log', (l) => broadcastJson({ t: 'log', ...l }));
+  link.on('action', (a) => broadcastJson({ t: 'action', ...a }));
+  link.on('hit', (h) => broadcastJson({ t: 'hit', ...h }));
+  link.on('video', (b: Buffer) => broadcastBinary(0x00, b));
+  link.on('audio', (b: Buffer) => broadcastBinary(0x01, b));
+
+  wss.on('connection', (ws) => {
+    clients.add(ws);
+    sendJson(ws, { t: 'hello', robot: { ip: opts.robotIp, connection: opts.connection } });
+    sendJson(ws, { t: 'state', ...link.state });
+    ws.on('close', () => {
+      clients.delete(ws);
+      if (clients.size === 0) link.clientFailsafe();
+    });
+    ws.on('message', (raw: Buffer) => {
+      let m: Record<string, unknown>;
+      try { m = JSON.parse(raw.toString()); } catch { return; }
+      handle(m, ws);
+    });
+  });
+
+  const result = (ws: WebSocket, ok: boolean, msg?: string) =>
+    sendJson(ws, { t: 'result', ok, ...(msg ? { msg } : {}) });
+
+  function handle(m: Record<string, unknown>, ws: WebSocket): void {
+    const num = (k: string, d = 0) => (typeof m[k] === 'number' && Number.isFinite(m[k]) ? (m[k] as number) : d);
+    try {
+      switch (m.c) {
+        case 'drive': link.drive(num('x'), num('y'), num('z')); break;
+        case 'wheels': link.driveWheels(num('w1'), num('w2'), num('w3'), num('w4')); break;
+        case 'stop': link.stopAll(); break;
+        case 'gimbal_speed': link.gimbalSpeed(num('yaw'), num('roll'), num('pitch')); break;
+        case 'gimbal_goto':
+          void link.gimbalGoto({
+            yaw: m.yaw as number | undefined, roll: m.roll as number | undefined,
+            pitch: m.pitch as number | undefined, speed: num('speed', 60),
+            relative: !!m.relative,
+          }).then(() => result(ws, true), (e) => result(ws, false, (e as Error).message));
+          break;
+        case 'gimbal_recenter':
+          void link.gimbalRecenter(num('speed', 60)).then(() => result(ws, true), (e) => result(ws, false, (e as Error).message));
+          break;
+        case 'gimbal_suspend':
+          void link.gimbalSuspend(!!m.on).then(() => result(ws, true), (e) => result(ws, false, (e as Error).message));
+          break;
+        case 'fire':
+          void link.fireBlaster(m.type === 'ir' ? 'ir' : 'gel', num('times', 1)).then(() => result(ws, true), (e) => result(ws, false, (e as Error).message));
+          break;
+        case 'gun_led': link.gunLed(num('r'), num('g'), num('b'), num('effect', 1)); break;
+        case 'led':
+          link.led({
+            compMask: num('compMask', 0x3f), ledMask: num('ledMask', 0xff),
+            effect: num('effect', 1) as 0 | 1 | 2 | 3 | 4 | 5,
+            r: num('r'), g: num('g'), b: num('b'),
+            t1: num('t1', 500), t2: num('t2', 500),
+          });
+          break;
+        case 'mode':
+          void link.setRobotMode(num('mode') as 0 | 1 | 2).then(() => result(ws, true), (e) => result(ws, false, (e as Error).message));
+          break;
+        case 'photo':
+          void link.photo().then(() => result(ws, true), (e) => result(ws, false, (e as Error).message));
+          break;
+        case 'zoom': link.zoom(num('value')); break;
+        case 'gripper':
+          void link.gripper(num('control') as 0 | 1 | 2).then(() => result(ws, true), (e) => result(ws, false, (e as Error).message));
+          break;
+        case 'servo':
+          void link.servo(num('id'), num('angle')).then(() => result(ws, true), (e) => result(ws, false, (e as Error).message));
+          break;
+        case 'video':
+          if (m.on) link.startVideo(resToNum(m.res)); else link.stopVideo();
+          break;
+        case 'audio':
+          if (m.on) link.startAudio(); else link.stopAudio();
+          break;
+        default: result(ws, false, `unknown command ${m.c}`);
+      }
+    } catch (e) {
+      result(ws, false, (e as Error).message);
+    }
+  }
+
+  const resToNum = (r: unknown): 0 | 1 | 2 => (r === '360p' ? 1 : r === '540p' ? 2 : 0);
+
+  server.listen(opts.wsPort, () => {
+    console.log(`gateway listening on :${opts.wsPort} (ws path /ws), robot=${opts.robotIp}`);
+  });
+
+  // connect to the robot with backoff; survives robot reboots
+  let attempt = 0;
+  const dial = () => {
+    if (link.closed) return;
+    link.connect().catch((e) => {
+      const delay = Math.min(15_000, 1000 * 2 ** Math.min(attempt++, 4));
+      console.log(`robot connect failed: ${(e as Error).message} — retry in ${delay}ms`);
+      broadcastJson({ t: 'log', level: 'warn', msg: `connect failed: ${(e as Error).message}`, ts: Date.now() });
+      setTimeout(dial, delay);
+    });
+  };
+  dial();
+
+  return {
+    close: () => { link.close(); server.close(); },
+    link,
+  };
+}
