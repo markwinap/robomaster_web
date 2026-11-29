@@ -15,7 +15,8 @@ browser (WebCodecs H.264, Web Audio, keyboard/gamepad/pointer)
    ⇅ WebSocket  ws://gateway:8080/ws        text = JSON commands/telemetry
    ⇅                                       binary = [tag][H.264 Annex-B | s16 PCM]
 gateway (Node)  — DUML session state machine + media bridge
-   ⇅ UDP 20020/30030 · TCP 40921/40922    network SDK service (most firmware)
+   ⇅ UDP 20020/30030 · TCP 40921/40922    network SDK service (older firmware)
+   ⇅ or UDP 20020/30030 from the bus bridge   recent firmware binds no SDK port
    ⇅ or one serial line, /dev/cu.usbmodem* the robot's USB gadget — no network
 RoboMaster S1
 ```
@@ -38,10 +39,11 @@ Dev mode with HMR: `npm run dev:web` (Vite on :5173, proxies `/ws` to :8080).
 
 ## Connect to a real S1
 
-The gateway speaks DJI's **standard network SDK protocol** (UDP 20020/30030,
-the same one the RoboMaster app uses) — that is the default, universal path for
-stock firmware. Every frame goes to receiver `0x09` and the robot's proxy
-dispatches, byte-for-byte like DJI's own client. No firmware-specific hacks:
+The gateway speaks DJI's **standard network SDK protocol** (UDP 20020/30030) —
+the documented SDK service, and the only network door that carries the `0x3f`
+command set this portal needs. Every frame goes to receiver `0x09` and the
+robot's proxy dispatches, byte-for-byte like DJI's own client. No
+firmware-specific hacks:
 
 - **WiFi AP mode** (robot's own hotspot): `--robot 192.168.2.1 --conn ap`
 - **USB / RNDIS**: interface gets 192.168.42.x → `--robot 192.168.42.2 --conn rndis`
@@ -87,6 +89,18 @@ opens nothing). The reason is a config gap, not a handshake or a crypto problem:
 route item for 20020/30030 at all**. There is no client-side workaround — the
 door is simply not open. The USB path above is the recommended answer; if you
 have root SSH, the repo also ships an on-device bridge:
+
+> **Why not just use the port the DJI app uses?** The app does not use the SDK
+> ports at all — it rides UDP **10607**, DJI's `sw_v2_proto` slide-window
+> transport (`NOTES/14` §1.3 of the research repo, with a working client in
+> `tools/sw_v2_client.py`). That channel is real, keyless and open to any host
+> that sends its manage request, but it only serves the app's own traffic:
+> `00/01` version polls, `00/3f` + `40/*` buffer/config, and pushes of `00/02`,
+> `00/07`, `00/3f` and `40/48`. A `0x3f` RM command sent there is accepted by the
+> transport and never answered — checked against receivers `0x09`, `0x01`,
+> `0x28`, `0xa9`, `0x07` and `0x03`. So 10607 is a read-only observation path,
+> not a control door, and it does not remove the need for the bridge or the
+> cable.
 
 1. Deploy and start the bridge (exposes UDP 20020/30030, relays to the bus):
    ```sh
