@@ -51,26 +51,10 @@ Dev mode with HMR: `npm run dev:web` (Vite on :5173, proxies `/ws` to :8080).
 
 ## Connect to a real S1
 
-**Verified on firmware 00.06.0521 (STA mode).** That firmware exposes DUML *only*
-on the robot's internal message bus — it binds no network SDK ports at all (no
-UDP 20020/30030, no TCP 40921/40922; confirmed via `/proc/net/udp` on the device,
-and enabling SDK mode opens nothing). So on this firmware:
-
-1. SSH in as root (debug firmware allows it) and start the bus bridge, which
-   exposes UDP 20020/30030 on the LAN and relays frames to the bus:
-   ```sh
-   tools/deploy-bridge.sh 192.168.1.172   # pushes tools/duml_bus_bridge.py, daemonizes it
-   ```
-2. Start the gateway with `--no-media` (this firmware has no video/audio
-   service — the portal's camera panel is disabled):
-   ```sh
-   npm run start -- --robot 192.168.1.172 --conn sta --no-media
-   ```
-3. Open `http://localhost:8080`. Drive, gimbal (goto + velocity), shooter,
-   LEDs and telemetry are hardware-verified; see the gotchas below.
-
-On firmware that *does* run the network SDK service (or against the DJI sim),
-skip the bridge and connect directly:
+The gateway speaks DJI's **standard network SDK protocol** (UDP 20020/30030,
+the same one the RoboMaster app uses) — that is the default, universal path for
+stock firmware. Every frame goes to receiver `0x09` and the robot's proxy
+dispatches, byte-for-byte like DJI's own client. No firmware-specific hacks:
 
 - **WiFi AP mode** (robot's own hotspot): `--robot 192.168.2.1 --conn ap`
 - **USB / RNDIS**: interface gets 192.168.42.x → `--robot 192.168.42.2 --conn rndis`
@@ -79,6 +63,28 @@ skip the bridge and connect directly:
 Make sure no DJI app is connected — the SDK slot is exclusive. The gateway
 re-dials with backoff, keeps a 1 Hz heartbeat, and re-arms subscriptions after
 disconnects, so the robot can reboot without restarting anything.
+
+**Fallback for firmware with no network SDK service.** Our test robot (fw
+00.06.0521, STA) exposes DUML *only* on the robot's internal message bus — it
+binds no network SDK ports at all (no UDP 20020/30030, no TCP 40921/40922;
+confirmed via `/proc/net/udp` on the device, and enabling SDK mode opens
+nothing). For that case the repo ships an on-device bridge; it needs root SSH,
+so it is only reachable on debug/modded firmware:
+
+1. Deploy and start the bridge (exposes UDP 20020/30030, relays to the bus):
+   ```sh
+   tools/deploy-bridge.sh 192.168.1.172   # pushes tools/duml_bus_bridge.py, daemonizes it
+   ```
+2. Start the gateway in bridge mode — `--bridge` switches the framing to raw-bus
+   semantics (per-device receiver bytes: chassis `0xc3`, gimbal `0x04`, gun
+   `0x17`; plus the `3f/19` chassis work-mode call), and `--no-media` drops the
+   absent video/audio service:
+   ```sh
+   npm run start -- --robot 192.168.1.172 --conn sta --bridge --no-media
+   ```
+3. Open `http://localhost:8080`. Drive, gimbal (goto + velocity), shooter,
+   LEDs and telemetry are hardware-verified through this path; see the
+   gotchas below.
 
 ## Controls
 
@@ -144,7 +150,8 @@ packages/web       Vite + vanilla TS portal. WebCodecs pipeline, Web Audio,
 - **the receiver byte is the FC's dispatcher**: chassis cmds → host 306, gimbal
   → 400, gun → 2300; only proxy/LED/tank cmds belong to 900. Wrong receiver
   gets a 1-byte ack `0xe0` (INVALID_CMD) — on the network path the proxy papers
-  over this, on the bus path you must get it right
+  over this (everything to 0x09), on the bus path you must get it right; the
+  gateway switches framing automatically with `--bridge`
 - **drive is silently ignored until the chassis is in SDK work mode** — the
   gateway sends `3f/19 = 1` (receiver 306) at connect
 - TOF distance is the only **big-endian** field in the protocol

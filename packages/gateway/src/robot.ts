@@ -26,6 +26,11 @@ export interface RobotLinkOptions {
   /** firmware without the network media service (TCP 40921/40922 never bound):
    *  skip 3f/d2 arming and the TCP dial entirely */
   noMedia?: boolean;
+  /** the target is a raw-bus bridge (tools/duml_bus_bridge.py), not DJI's
+   *  network SDK proxy: honour per-device receiver bytes (chassis 0xc3,
+   *  gimbal 0x04, gun 0x17). Default false = stock network SDK path, where
+   *  DJI's own client sends every frame to 0x09 and the proxy dispatches. */
+  busBridge?: boolean;
 }
 
 export const DEFAULT_SUBSCRIPTIONS: Partial<Record<duml.SubjectName, number>> = {
@@ -123,14 +128,17 @@ export class RobotLink extends EventEmitter {
     if (sdk.payload[0] !== 0) throw new Error(`3f/d1 retcode ${sdk.payload[0]}`);
     this.state.sdkMode = true;
 
-    // [4b] chassis SDK work mode — the FC ignores drive frames otherwise.
-    // On the bus this is 3f/19 to the chassis host (gen-A rm_ctrl.py:355);
-    // over the network proxy 3f/46 covers it, so only warn on failure.
-    try {
-      const wm = await this.request(duml.chassisWorkMode(1));
-      if (wm.payload[0] !== 0) this.log('warn', `3f/19 work mode retcode ${wm.payload[0]}`);
-    } catch (e) {
-      this.log('warn', `3f/19 work mode: ${(e as Error).message}`);
+    // [4b] chassis SDK work mode — the FC ignores drive frames without it.
+    // Bus path: 3f/19 to the chassis host (gen-A rm_ctrl.py:355). The stock
+    // network proxy never sees this cmd from DJI's client (3f/46 covers it),
+    // so only send it when talking to a raw-bus bridge.
+    if (this.opts.busBridge) {
+      try {
+        const wm = await this.request(duml.chassisWorkMode(1));
+        if (wm.payload[0] !== 0) this.log('warn', `3f/19 work mode retcode ${wm.payload[0]}`);
+      } catch (e) {
+        this.log('warn', `3f/19 work mode: ${(e as Error).message}`);
+      }
     }
 
     // identity (best effort)
@@ -177,7 +185,9 @@ export class RobotLink extends EventEmitter {
     const seq = this.seq.next();
     const bytes = duml.encode({
       sender: duml.CLIENT_PACKID,
-      receiver: cmd.receiver ?? duml.TARGET_PACKID,
+      // stock network path: always 0x09, the proxy rewrites receivers;
+      // raw-bus path: the builder's device receiver, the FC dispatches on it
+      receiver: (this.opts.busBridge ? cmd.receiver : undefined) ?? duml.TARGET_PACKID,
       seq,
       attri,
       cmdSet: cmd.cmdSet,

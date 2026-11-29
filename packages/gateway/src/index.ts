@@ -32,6 +32,7 @@ startGateway({
   wsPort: Number(arg('ws-port', '8080')),
   webDist: path.resolve(here, arg('web', '../../web/dist')),
   noMedia: flag('no-media'),
+  busBridge: flag('bridge'),
 });
 
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {

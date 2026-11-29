@@ -226,6 +226,7 @@ class MockRobot {
       if (cs === duml.CMD_SET.RM && id === 0xd1) { this.sdkMode = f.payload[0] === 1; if (!this.sdkMode) this.subs = []; return ok(); }
       if (cs === duml.CMD_SET.RM && id === 0x47) return reply(Uint8Array.from([0, this.robotMode]));
       if (cs === duml.CMD_SET.RM && id === 0x46) { this.robotMode = f.payload[0]!; return ok(); }
+      if (cs === duml.CMD_SET.RM && id === 0x19) return ok(); // chassis work mode (bus-bridge path)
       if (cs === duml.CMD_SET.RM && id === 0x21) {
         const dv = new DataView(f.payload.buffer, f.payload.byteOffset);
         this.vx = dv.getFloat32(0, true); this.vy = dv.getFloat32(4, true); this.wz = dv.getFloat32(8, true);

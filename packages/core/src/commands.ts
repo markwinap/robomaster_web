@@ -8,7 +8,9 @@ import { CMD_SET, PACKID, TARGET_PACKID } from './addressing.ts';
 export interface Cmd {
   cmdSet: number;
   cmdId: number;
-  /** receiver override; defaults to the hdvt relay (0x09) */
+  /** receiver override — only honoured in raw-bus mode (gateway --bridge);
+   *  on the stock network path every frame goes to 0x09 and the proxy
+   *  dispatches, exactly like DJI's own client */
   receiver?: number;
   payload: Uint8Array;
 }
