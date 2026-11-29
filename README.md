@@ -18,21 +18,6 @@ gateway (Node)  — DUML session state machine + media bridge
 RoboMaster S1
 ```
 
-## Why no WebAssembly
-
-The brief allowed WASM "if required". It isn't, and using it would be slower:
-
-- **Video decode** — the robot streams raw H.264 Annex-B. The portal feeds it to
-  **WebCodecs `VideoDecoder`**, which runs on the platform's *hardware* video
-  path. `ffmpeg.wasm` is a software decoder: an order of magnitude slower,
-  ~2 MB of module, and main-thread pressure. At the S1's ≤30 fps / 720p the
-  entire JS hot path is the O(n) NAL start-code split in `@rmw/core`
-  (~50 k frame-splits/s of trivial work).
-- **Protocol codec** — DUML frames are ≤1 KB with table-driven CRC8/CRC16;
-  that's a few hundred ns per frame in plain JS. WASM boundary crossings would
-  cost more than the work itself.
-- **Total portal JS: ~13 kB** (5.4 kB gzip). Nothing here needs a heavier tool.
-
 ## Quick start (no robot needed)
 
 ```sh
@@ -132,7 +117,7 @@ packages/web       Vite + vanilla TS portal. WebCodecs pipeline, Web Audio,
                    keyboard/gamepad/pointer input, HUD.
 ```
 
-## Protocol gotchas this code handles (the ones that cost the most RE time)
+## Protocol gotchas this code handles
 
 - frame length is 10-bit with bit10 always set; `len = 13 + payload`
 - CRC8 over header bytes 0–2 only; CRC16 appended **low byte first**
