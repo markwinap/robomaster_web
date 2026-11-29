@@ -128,6 +128,7 @@ class MockRobot {
   private proxy = dgram.createSocket('udp4');
   private cmd = dgram.createSocket('udp4');
   private pushEp: { address: string; port: number } | null = null;
+  private node = duml.CLIENT_PACKID; // packid registered by 48/01
   private subs: Sub[] = [];
   private sdkMode = false;
   private robotMode = 0;
@@ -198,7 +199,7 @@ class MockRobot {
     if (!this.pushEp) return;
     const bytes = duml.encode({
       sender: duml.TARGET_PACKID,
-      receiver: duml.CLIENT_PACKID,
+      receiver: this.node, // whatever 48/01 registered: 0xc9 on the network, 0x0a on the USB gadget
       seq,
       attri: 0x00,
       cmdSet: duml.CMD_SET.VBUS,
@@ -269,8 +270,9 @@ class MockRobot {
 
       if (cs === duml.CMD_SET.VBUS) {
         if (id === 0x01) {
+          this.node = f.payload[0]!;
           this.pushEp = { address: rinfo.address, port: rinfo.port };
-          return reply(Uint8Array.from([0, duml.CLIENT_PACKID]));
+          return reply(Uint8Array.from([0, this.node]));
         }
         if (id === 0x03) {
           const dv = new DataView(f.payload.buffer, f.payload.byteOffset);
@@ -280,7 +282,7 @@ class MockRobot {
             freq: dv.getUint16(13, true),
             seq: f.seq,
           });
-          return reply(Uint8Array.from([0, duml.CLIENT_PACKID, 0, 0, 0, 0, 0, 0]));
+          return reply(Uint8Array.from([0, this.node, 0, 0, 0, 0, 0, 0]));
         }
         if (id === 0x04) {
           this.subs = this.subs.filter((s) => s.msgId !== f.payload[2]);

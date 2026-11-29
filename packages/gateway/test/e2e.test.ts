@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import dgram from 'node:dgram';
 import { EventEmitter } from 'node:events';
 import * as duml from '@rmw/core';
 import { RobotLink } from '../src/robot.ts';
 import { MockRobot } from '../src/mock-robot.ts';
+import type { Transport } from '../src/transport.ts';
 
 function waitFor<T>(em: EventEmitter, event: string, pred?: (v: T) => boolean, ms = 4000): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -18,17 +20,63 @@ function waitFor<T>(em: EventEmitter, event: string, pred?: (v: T) => boolean, m
   });
 }
 
-/** Wrap the link's UDP socket to record the receiver byte of every TX frame. */
-function spyReceivers(link: RobotLink) {
-  const tx: Array<{ cmdSet: number; cmdId: number; receiver: number }> = [];
-  const sock = (link as unknown as { sock: { send: (...a: unknown[]) => unknown } }).sock;
-  const orig = sock.send.bind(sock);
-  sock.send = (...a: unknown[]) => {
-    for (const f of duml.decodeAll(new Uint8Array(a[0] as Buffer)))
-      tx.push({ cmdSet: f.cmdSet, cmdId: f.cmdId, receiver: f.receiver });
-    return orig(...a);
+/** Record the sender/receiver of every frame a transport writes. */
+function spyFrames(t: Transport) {
+  const tx: Array<{ cmdSet: number; cmdId: number; sender: number; receiver: number }> = [];
+  const orig = t.write.bind(t);
+  t.write = (bytes: Uint8Array, port?: number) => {
+    for (const f of duml.decodeAll(bytes))
+      tx.push({ cmdSet: f.cmdSet, cmdId: f.cmdId, sender: f.sender, receiver: f.receiver });
+    orig(bytes, port);
   };
   return tx;
+}
+
+const linkTransport = (link: RobotLink) =>
+  (link as unknown as { transport: Transport }).transport;
+
+/**
+ * Stands in for the USB gadget: everything the link writes goes through a byte
+ * stream + deframer before it reaches the mock, and everything coming back is
+ * chopped into small reads with junk in front — the way CDC reads actually
+ * arrive (NOTES/13 §2.3). The mock itself is unchanged, on UDP.
+ */
+class StreamBridgeTransport extends EventEmitter implements Transport {
+  readonly label = 'stream-bridge';
+  private readonly cmdPort: number;
+  private readonly bindPort: number;
+  private sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+  private tx = new duml.StreamDeframer();
+  private rx = new duml.StreamDeframer();
+  private first = true;
+
+  constructor(cmdPort: number, bindPort: number) {
+    super();
+    this.cmdPort = cmdPort;
+    this.bindPort = bindPort;
+  }
+
+  open(): Promise<void> {
+    return new Promise((res) => {
+      this.sock.on('message', (m) => {
+        const noise = this.first ? Buffer.from('0 0 0 4206 3713 3875\n') : Buffer.alloc(0);
+        this.first = false;
+        const stream = Buffer.concat([noise, m]);
+        for (let i = 0; i < stream.length; i += 7)
+          for (const f of this.rx.feed(stream.subarray(i, Math.min(i + 7, stream.length))))
+            this.emit('frame', f);
+      });
+      this.sock.bind(this.bindPort, '127.0.0.1', () => res());
+    });
+  }
+
+  write(bytes: Uint8Array, port = this.cmdPort): void {
+    for (const f of this.tx.feed(bytes)) this.sock.send(Buffer.from(duml.encode(f)), port, '127.0.0.1');
+  }
+
+  close(): void {
+    this.sock.close();
+  }
 }
 
 test('full session against the mock robot: handshake, telemetry, actuation, video', async () => {
@@ -49,7 +97,7 @@ test('full session against the mock robot: handshake, telemetry, actuation, vide
     assert.equal(link.state.connected, true);
     assert.equal(link.state.sdkMode, true);
     assert.equal(link.state.sn, 'MOCK16S1TEST000000000000A');
-    const tx = spyReceivers(link);
+    const tx = spyFrames(linkTransport(link));
 
     // telemetry flows and dispatches by msg_id
     const atti = await waitFor<{ subject: string; data: any }>(link, 'telemetry', (t) => t.subject === 'attitude');
@@ -100,7 +148,7 @@ test('bus-bridge framing: actuation frames carry device receivers', async () => 
 
   try {
     await link.connect();
-    const tx = spyReceivers(link);
+    const tx = spyFrames(linkTransport(link));
 
     link.drive(1, 0, 0);
     await link.gimbalGoto({ yaw: 10 });
@@ -112,6 +160,66 @@ test('bus-bridge framing: actuation frames carry device receivers', async () => 
     assert.equal(recv(0x33), 0x09, 'led -> proxy/hdvt');
   } finally {
     link.close();
+    std.stop();
+  }
+});
+
+test('serial transport: gadget addressing, no 3f/d4, msg_ids cleared, stream framing', async () => {
+  const std = new MockRobot({ proxy: 30_030, cmd: 20_020, video: 40_921 });
+  await std.start();
+
+  const tr = new StreamBridgeTransport(20_020, 10_334);
+  const link = new RobotLink({
+    robotIp: '127.0.0.1',
+    clientPort: 10_334,
+    connection: 1,
+    serialPath: '/dev/fake-cdc', // selects the gadget rules; bytes go via tr
+    transport: tr,
+    subscriptions: { attitude: 10 },
+  });
+  const logs: string[] = [];
+  link.on('log', (e) => logs.push(e.msg));
+  const tx = spyFrames(tr); // installed before connect so the handshake is captured
+
+  try {
+    await link.connect();
+    assert.equal(link.state.connected, true);
+    assert.equal(link.state.sdkMode, true);
+
+    // 3f/d4 SET_SDK_CONNECTION is a network-only step: it hands the proxy a UDP
+    // source address, and the gadget never answers it
+    assert.equal(tx.find((f) => f.cmdId === 0xd4), undefined, 'no 3f/d4 over a cable');
+
+    // the gadget has one host slot: everything we send comes from packid 0x0a
+    assert.ok(tx.length > 5, 'handshake frames recorded');
+    assert.ok(tx.every((f) => f.sender === 0x0a), 'host packid 0x0a on every frame');
+
+    // 3f/19 chassis work mode is sent on any raw bus, and the FC dispatches on
+    // the per-device receiver byte
+    assert.equal(tx.find((f) => f.cmdId === 0x19)?.receiver, 0xc3, '3f/19 -> chassis host');
+    link.drive(1, 0, 0);
+    assert.equal(tx.find((f) => f.cmdId === 0x21)?.receiver, 0xc3, 'drive -> chassis host');
+
+    // subscriptions outlive the link, so each msg_id is deleted before it is used
+    const vbus = tx.filter((f) => f.cmdSet === 0x48).map((f) => f.cmdId);
+    assert.ok(vbus.indexOf(0x04) >= 0 && vbus.indexOf(0x04) < vbus.indexOf(0x03),
+      `48/04 must precede 48/03, got ${vbus.join(',')}`);
+
+    // pushes survive being chopped into 7-byte reads behind ASCII junk
+    const atti = await waitFor<{ subject: string; data: any }>(link, 'telemetry', (t) => t.subject === 'attitude');
+    assert.ok(Number.isFinite(atti.data.yaw));
+
+    // no camera on this path: the proxy's TCP media ports are not reachable
+    link.startVideo(0);
+    assert.equal(link.state.video, false);
+    assert.ok(logs.some((m) => m.includes('video needs the network media service')));
+  } finally {
+    link.close();
+    // close() must unsubscribe by hand — a stale msg_id answers the next
+    // session's 48/03 with 0x23 and that subject then streams nothing
+    const teardown = tx.filter((f) => f.cmdSet === 0x48 && f.cmdId === 0x04);
+    assert.ok(teardown.length >= 1, 'close() unsubscribes before resetting the node');
+    assert.ok(tx.at(-1)?.cmdId === 0x02, 'last frame is 48/02 node reset');
     std.stop();
   }
 });

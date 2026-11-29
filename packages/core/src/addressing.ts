@@ -16,6 +16,11 @@ export function byte2host(packid: number): { module: number; instance: number } 
 export const CLIENT_PACKID = host2byte(9, 6); // 0xc9
 /** hdvt / air unit — the default command receiver, host 900 → packid 0x09. */
 export const TARGET_PACKID = host2byte(9, 0); // 0x09
+/** The USB CDC gadget has exactly one host slot: host 1000 → packid 0x0a.
+ *  VERIFIED on fw 00.06.0521 — frames sent from 0xc9 on that channel are
+ *  ignored outright, and a second node (0x0b) is never answered. One cable,
+ *  one client. */
+export const HOST_PACKID = host2byte(10, 0); // 0x0a
 
 export const PACKID = {
   camera: host2byte(1, 0), // 0x01

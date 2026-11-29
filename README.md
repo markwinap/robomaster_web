@@ -2,7 +2,8 @@
 
 A web portal for the **DJI RoboMaster S1**: live camera, turret (gimbal) control,
 chassis drive, shooter, LEDs, and telemetry — spoken in the robot's raw **DUML**
-protocol over its SDK service. No DJI app, no cloud, no vendor SDK.
+protocol, over its network SDK service or straight down the USB cable. No DJI
+app, no cloud, no vendor SDK.
 
 Reverse-engineered protocol contract: see the sibling research repo
 [`dji_robomaster_re`](https://github.com/markwinap/dji_robomaster_re), especially
@@ -14,7 +15,8 @@ browser (WebCodecs H.264, Web Audio, keyboard/gamepad/pointer)
    ⇅ WebSocket  ws://gateway:8080/ws        text = JSON commands/telemetry
    ⇅                                       binary = [tag][H.264 Annex-B | s16 PCM]
 gateway (Node)  — DUML session state machine + media bridge
-   ⇅ UDP 20020 commands/telemetry · UDP 30030 proxy · TCP 40921 video · TCP 40922 audio
+   ⇅ UDP 20020/30030 · TCP 40921/40922    network SDK service (most firmware)
+   ⇅ or one serial line, /dev/cu.usbmodem* the robot's USB gadget — no network
 RoboMaster S1
 ```
 
@@ -49,12 +51,42 @@ Make sure no DJI app is connected — the SDK slot is exclusive. The gateway
 re-dials with backoff, keeps a 1 Hz heartbeat, and re-arms subscriptions after
 disconnects, so the robot can reboot without restarting anything.
 
-**Fallback for firmware with no network SDK service.** Our test robot (fw
-00.06.0521, STA) exposes DUML *only* on the robot's internal message bus — it
-binds no network SDK ports at all (no UDP 20020/30030, no TCP 40921/40922;
-confirmed via `/proc/net/udp` on the device, and enabling SDK mode opens
-nothing). For that case the repo ships an on-device bridge; it needs root SSH,
-so it is only reachable on debug/modded firmware:
+### USB cable, no network at all (works on every firmware)
+
+The S1's USB-C port enumerates as a CDC-ACM gadget and speaks DUML on it
+directly — no bridge, no root, no network service, nothing installed on the
+robot. This is the one control path that every firmware has:
+
+```sh
+npm run start -- --serial auto            # or --serial /dev/cu.usbmodem1405
+```
+
+macOS shows it as `/dev/cu.usbmodem*`, Linux as `/dev/ttyACM*`. The gateway
+configures the port raw 8N1 with `stty` and frames DUML out of the byte stream
+itself. Two things differ from the network path, and the gateway handles both:
+
+- the gadget has **one host slot**, node id 1000 / packid `0x0a` — the network
+  client's `0xc9` is ignored there, so every frame is sent from `0x0a`;
+- it is a **stream**, not datagrams, so a frame can arrive split across reads
+  and the robot mixes plain ASCII status text into it. The deframer resyncs on
+  the `0x55` SOF and skips the junk.
+
+The gadget never carries the media service, so `--serial` implies `--no-media`:
+everything except the camera works. Verified on hardware: telemetry at 10 Hz
+(attitude / gimbal / ESC / velocity / TOF / battery), gimbal goto and recenter,
+drive, LEDs.
+
+### Fallback for firmware with no network SDK service
+
+Our test robot (fw 00.06.0521, STA) exposes DUML *only* on the robot's internal
+message bus — it binds no network SDK ports at all (no UDP 20020/30030, no TCP
+40921/40922; confirmed via `/proc/net/udp` on the device, and enabling SDK mode
+opens nothing). The reason is a config gap, not a handshake or a crypto problem:
+`dji_hdvt_uav`'s `rm_sdk_proxy.cpp` only enables an SDK channel after
+`duss_mb_find_route_item(prot, port)`, and the shipped `dji.json` declares **no
+route item for 20020/30030 at all**. There is no client-side workaround — the
+door is simply not open. The USB path above is the recommended answer; if you
+have root SSH, the repo also ships an on-device bridge:
 
 1. Deploy and start the bridge (exposes UDP 20020/30030, relays to the bus):
    ```sh
@@ -106,13 +138,17 @@ Three layers compensate:
 
 ```
 packages/core      zero-dependency DUML codec: CRC8/CRC16 (DJI-table-identical),
-                   frame encode/decode, packid addressing, every command builder,
+                   frame encode/decode, stream deframer for byte-stream carriers
+                   (SOF resync), packid addressing, every command builder,
                    telemetry subject parsers, incremental Annex-B → WebCodecs
                    chunker (SPS/PPS → avcC). Shared by browser and gateway.
 packages/gateway   Node: RobotLink session state machine (3f/d4 → bind → 48/01
                    node pin → 1 Hz heartbeat → 3f/d1 SDK mode → 48/03 subs),
-                   velocity failsafe, video/audio arm-and-connect with re-arm,
-                   WS bridge + static hosting. Plus the mock robot.
+                   over a Transport seam — UdpTransport (network SDK) or
+                   SerialTransport (USB gadget, stty raw 8N1 + fs reads, no
+                   native dependency). Velocity failsafe, video/audio
+                   arm-and-connect with re-arm, WS bridge + static hosting.
+                   Plus the mock robot.
 packages/web       Vite + vanilla TS portal. WebCodecs pipeline, Web Audio,
                    keyboard/gamepad/pointer input, HUD.
 ```
@@ -143,12 +179,27 @@ packages/web       Vite + vanilla TS portal. WebCodecs pipeline, Web Audio,
 - video: `3f/d2` arms exactly one TCP accept on 40921 — command first, then
   connect, and re-arm after every disconnect
 - `3f/d1 = 0` clears all subscriptions; `48/01` re-run cancels running actions
+- **subscriptions outlive the link** (verified on the USB channel): a `msg_id`
+  left bound from a previous run answers the next `48/03` with retcode `0x23`
+  and that subject then streams nothing, so every subscribe is preceded by a
+  `48/04` delete for that `msg_id`
+- **`action_id` (byte 0 of `3f/b0`/`3f/b2`) is a task handle, not a counter**:
+  reusing one the FC still holds open acks `retcode 0 accept 0` and executes
+  nothing, so each command takes a fresh id. `3f/b2` also latches
+  `gimbal_pos` flag bit 2 (`return_center`) and the FC then ignores new
+  `3f/b0`s — the gateway clears it with a `3f/b2` cancel before the next goto.
+  Keep absolute yaw targets inside ±150° of centre
+- USB/serial only: the host is node **1000 / packid `0x0a`** (the gadget's one
+  host slot), `3f/d4` is skipped because it is a network-only step the gadget
+  never answers, and the stream carries occasional plain-ASCII status text the
+  deframer reports as `UNSYNCED` — that is not corruption
 
 ## Status
 
 Works end-to-end against the mock robot (`npm test`) **and against a real S1**
-(fw 00.06.0521, STA): handshake, telemetry (attitude/velocity/gimbal/ESC/
-battery/TOF), drive, gimbal goto + velocity + recenter, LEDs — all verified on
-hardware through the bus bridge. Video is unavailable on that firmware (no
-media service); the portal runs with `--no-media`. The shooter command path is
-wired (receiver 2300) but was not fired during testing.
+(fw 00.06.0521, STA). Two transports are hardware-verified: the bus bridge over
+the network, and the USB gadget with `--serial` — handshake, telemetry
+(attitude/velocity/gimbal/ESC/battery/TOF at 10 Hz), drive, gimbal goto +
+velocity + recenter, and LEDs. Video is unavailable on that firmware (no media
+service), so both paths run with `--no-media`. The shooter command path is wired
+(receiver 2300) but was not fired during testing.

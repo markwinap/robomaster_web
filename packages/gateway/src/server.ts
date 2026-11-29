@@ -71,7 +71,12 @@ export function startGateway(opts: GatewayOptions) {
 
   link.on('telemetry', (t) => broadcastJson({ t: 'telemetry', ...t }));
   link.on('state', (s) => broadcastJson({ t: 'state', ...s }));
-  link.on('log', (l) => broadcastJson({ t: 'log', ...l }));
+  link.on('log', (l) => {
+    broadcastJson({ t: 'log', ...l });
+    // the gateway runs in a terminal: a serial link's diagnostics (stty, stream
+    // resync, the device going away) must be visible without a browser attached
+    console.log(`[${l.level}] ${l.msg}`);
+  });
   link.on('action', (a) => broadcastJson({ t: 'action', ...a }));
   link.on('hit', (h) => broadcastJson({ t: 'hit', ...h }));
   link.on('video', (b: Buffer) => broadcastBinary(0x00, b));
@@ -157,7 +162,8 @@ export function startGateway(opts: GatewayOptions) {
   const resToNum = (r: unknown): 0 | 1 | 2 => (r === '360p' ? 1 : r === '540p' ? 2 : 0);
 
   server.listen(opts.wsPort, () => {
-    console.log(`gateway listening on :${opts.wsPort} (ws path /ws), robot=${opts.robotIp}`);
+    const target = opts.serialPath ? `serial ${opts.serialPath}` : `robot ${opts.robotIp}`;
+    console.log(`gateway listening on :${opts.wsPort} (ws path /ws), ${target}`);
   });
 
   // connect to the robot with backoff; survives robot reboots

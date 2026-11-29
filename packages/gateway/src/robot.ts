@@ -1,20 +1,30 @@
 /**
  * RobotLink — the DUML session state machine (NOTES/14_raw_protocol_spec.md §5)
- * over one UDP socket, plus the TCP media streams (§8).
+ * over one transport (§transport.ts), plus the TCP media streams (§8).
  *
  * Hard rules implemented here:
- *  - ONE socket for the whole session; 48/01 pins the push endpoint to its
+ *  - ONE transport for the whole session; 48/01 pins the push endpoint to its
  *    source address, so the announced client port is bound first.
  *  - 3f/d5 heartbeat at 1 Hz — 3 s of silence kills the session.
  *  - 3f/d1 = 1 before any actuation.
  *  - One uuid per 48/03 subscribe, fresh msg_id, dispatch pushes by msg_id.
  *  - Velocity has no wire watchdog: re-send at 10 Hz while driving, explicit
  *    zero on failsafe (no client / stale command).
+ *
+ * Two carriers, one state machine. The differences are all in connect() and
+ * come from what the S1 actually does on each (NOTES/13 §2.1/§2.3):
+ *  - 3f/d4 SET_SDK_CONNECTION is a network-only step: it hands the proxy the
+ *    UDP source address to push to. There is nothing to hand over a cable.
+ *  - the USB gadget's host slot is packid 0x0a (host 1000); 0xc9 is ignored.
+ *  - per-device receiver bytes (chassis 0xc3, gimbal 0x04, gun 0x17) are only
+ *    honoured by the FC on a raw bus; the network proxy wants 0x09 everywhere.
+ *  - subscriptions outlive the link, so msg_ids are deleted before reuse.
  */
-import dgram from 'node:dgram';
 import net from 'node:net';
 import { EventEmitter } from 'node:events';
 import * as duml from '@rmw/core';
+import { SerialTransport, UdpTransport } from './transport.ts';
+import type { Transport } from './transport.ts';
 
 export interface RobotLinkOptions {
   robotIp: string;
@@ -31,6 +41,12 @@ export interface RobotLinkOptions {
    *  gimbal 0x04, gun 0x17). Default false = stock network SDK path, where
    *  DJI's own client sends every frame to 0x09 and the proxy dispatches. */
   busBridge?: boolean;
+  /** talk to the robot's USB CDC gadget / UART instead of the network proxy:
+   *  character device path, no bridge and no network service involved. */
+  serialPath?: string;
+  serialBaud?: number;
+  /** inject a transport (tests); overrides serialPath/robotIp */
+  transport?: Transport;
 }
 
 export const DEFAULT_SUBSCRIPTIONS: Partial<Record<duml.SubjectName, number>> = {
@@ -71,7 +87,7 @@ export class RobotLink extends EventEmitter {
     sn: null, version: null, robotMode: null,
   };
 
-  private sock: dgram.Socket | null = null;
+  private transport: Transport | null = null;
   private seq = new duml.Seq();
   private pending = new Map<number, Pending>();
   private msgId = 19; // allocates 20..255 per reference client
@@ -93,6 +109,26 @@ export class RobotLink extends EventEmitter {
     this.opts = opts;
   }
 
+  /** true when the carrier is a raw byte stream (USB gadget / UART), not UDP */
+  private get serial(): boolean {
+    return !!this.opts.serialPath;
+  }
+
+  /** true when the FC, not DJI's proxy, dispatches our receiver byte */
+  private get rawBus(): boolean {
+    return this.serial || !!this.opts.busBridge;
+  }
+
+  /** our own address: the gadget has one host slot, packid 0x0a */
+  private get hostPackid(): number {
+    return this.serial ? duml.HOST_PACKID : duml.CLIENT_PACKID;
+  }
+
+  /** media needs the network proxy's TCP 40921/40922, so a cable has none */
+  private get mediaEnabled(): boolean {
+    return !this.opts.noMedia && !this.serial;
+  }
+
   private log(level: string, msg: string) {
     this.emit('log', { level, msg, ts: Date.now() });
   }
@@ -101,23 +137,30 @@ export class RobotLink extends EventEmitter {
 
   async connect(): Promise<void> {
     const { robotIp, clientPort, connection } = this.opts;
-    this.sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
-    this.sock.on('message', (m) => this.onDatagram(m));
-    this.sock.on('error', (e) => this.log('warn', `udp: ${(e as Error).message}`));
+    this.transport =
+      this.opts.transport ??
+      (this.serial
+        ? new SerialTransport({ path: this.opts.serialPath!, baud: this.opts.serialBaud })
+        : new UdpTransport({ host: robotIp, cmdPort: CMD_PORT, clientPort }));
+    this.transport.on('frame', (f) => this.onFrame(f));
+    this.transport.on('log', (e) => this.emit('log', e));
+    await this.transport.open();
+    this.log('info', `transport ${this.transport.label}`);
 
-    await new Promise<void>((res) => this.sock!.bind(clientPort, () => res()));
-    this.log('info', `bound udp :${clientPort}`);
+    // [1] SET_SDK_CONNECTION from the real socket (0.0.0.0 = use source addr).
+    // Network only: this exists to hand the proxy a UDP source address, and on
+    // the USB channel it is not answered at all (NOTES/13 §2.3).
+    if (!this.serial) {
+      const conn = await this.request(duml.sdkConnection({ connection, port: clientPort }), PROXY_PORT);
+      const state = conn.payload[1] ?? 0;
+      if (state === 1) throw new Error('robot rejected SDK connection (service busy)');
+      this.log('info', '3f/d4 accepted');
+    }
 
-    // [1] SET_SDK_CONNECTION from the real socket (0.0.0.0 = use source addr)
-    const conn = await this.request(duml.sdkConnection({ connection, port: clientPort }), PROXY_PORT);
-    const state = conn.payload[1] ?? 0;
-    if (state === 1) throw new Error('robot rejected SDK connection (service busy)');
-    this.log('info', '3f/d4 accepted');
-
-    // [2] ADD_NODE — pins the push endpoint to this socket's source address
-    const node = await this.request(duml.vbusAddNode(duml.CLIENT_PACKID));
+    // [2] ADD_NODE — pins the push endpoint to this transport's source
+    const node = await this.request(duml.vbusAddNode(this.hostPackid));
     if (node.payload[0] !== 0 && node.payload[0] !== 0x50) throw new Error(`48/01 retcode ${node.payload[0]}`);
-    this.log('info', '48/01 node registered');
+    this.log('info', `48/01 node ${this.hostPackid} registered`);
 
     // [3] heartbeat at 1 Hz, forever
     this.hbTimer = setInterval(() => this.fire(duml.heartbeat()), 1000);
@@ -129,10 +172,10 @@ export class RobotLink extends EventEmitter {
     this.state.sdkMode = true;
 
     // [4b] chassis SDK work mode — the FC ignores drive frames without it.
-    // Bus path: 3f/19 to the chassis host (gen-A rm_ctrl.py:355). The stock
-    // network proxy never sees this cmd from DJI's client (3f/46 covers it),
-    // so only send it when talking to a raw-bus bridge.
-    if (this.opts.busBridge) {
+    // 3f/19 to the chassis host (gen-A rm_ctrl.py:355). The stock network
+    // proxy never sees this cmd from DJI's client (3f/46 covers it), so only
+    // send it when we are talking to the raw bus.
+    if (this.rawBus) {
       try {
         const wm = await this.request(duml.chassisWorkMode(1));
         if (wm.payload[0] !== 0) this.log('warn', `3f/19 work mode retcode ${wm.payload[0]}`);
@@ -143,6 +186,10 @@ export class RobotLink extends EventEmitter {
 
     // identity (best effort)
     await this.readIdentity().catch(() => undefined);
+    if (this.serial && !this.state.sn) {
+      this.log('info', 'identity reads (00/51, 00/4f) are not answered on the USB channel: '
+        + 'the robot pushes 00/01 versions unsolicited there instead');
+    }
 
     // telemetry subscriptions — one uuid per request, fresh msg_id (§6.8)
     const subs = this.opts.subscriptions ?? DEFAULT_SUBSCRIPTIONS;
@@ -151,7 +198,12 @@ export class RobotLink extends EventEmitter {
       if (uuid === undefined || !freq) continue;
       const id = this.allocMsgId();
       this.subNames.set(id, name as duml.SubjectName);
-      const ack = await this.request(duml.vbusSubscribe(duml.CLIENT_PACKID, id, uuid, freq));
+      // Subscriptions outlive the link on the raw bus: a 48/03 onto a msg_id
+      // the robot still holds answers retcode 0x23 and is then silently
+      // ignored, leaving you reading the previous run's subject. Delete first
+      // (0x05 back means it was free), in order on the same transport.
+      if (this.rawBus) this.fire(duml.vbusUnsubscribe(this.hostPackid, id));
+      const ack = await this.request(duml.vbusSubscribe(this.hostPackid, id, uuid, freq));
       if (ack.payload[0] !== 0 && ack.payload[0] !== 0x50) {
         this.log('warn', `subscribe ${name} rejected (retcode ${ack.payload[0]})`);
       }
@@ -160,20 +212,23 @@ export class RobotLink extends EventEmitter {
     this.state.connected = true;
     this.startFailsafe();
     this.emit('state', { ...this.state });
-    this.log('info', `session active with ${robotIp}`);
+    this.log('info', `session active with ${this.transport.label}`);
   }
 
   private async readIdentity(): Promise<void> {
-    const sn = await this.request(duml.getSn());
+    // best effort on every carrier; on the USB channel the robot pushes 00/01
+    // versions unsolicited rather than answering reads, so keep it short
+    const to = this.serial ? 600 : 1500;
+    const sn = await this.request(duml.getSn(), CMD_PORT, to);
     const len = sn.payload[1] ?? 0;
     if (len > 0) this.state.sn = Buffer.from(sn.payload.subarray(3, 3 + len)).toString('ascii');
-    const ver = await this.request(duml.getProductVersion());
+    const ver = await this.request(duml.getProductVersion(), CMD_PORT, to);
     if (ver.payload.length >= 12) {
       const dv = new DataView(ver.payload.buffer, ver.payload.byteOffset);
       const cc = dv.getUint16(9, true), bb = dv.getUint8(11), aa = dv.getUint8(12);
       this.state.version = `${aa}.${bb}.${cc.toString().padStart(4, '0')}`;
     }
-    const mode = await this.request(duml.robotModeGet());
+    const mode = await this.request(duml.robotModeGet(), CMD_PORT, to);
     if (mode.payload.length >= 2) this.state.robotMode = mode.payload[1]!;
     this.emit('state', { ...this.state });
   }
@@ -181,20 +236,21 @@ export class RobotLink extends EventEmitter {
   // ------------------------------------------------------------- framing ---
 
   private send(cmd: duml.Cmd, attri: number, port = CMD_PORT): number {
-    if (!this.sock) throw new Error('not connected');
+    const t = this.transport;
+    if (!t) throw new Error('not connected');
     const seq = this.seq.next();
     const bytes = duml.encode({
-      sender: duml.CLIENT_PACKID,
+      sender: this.hostPackid,
       // stock network path: always 0x09, the proxy rewrites receivers;
       // raw-bus path: the builder's device receiver, the FC dispatches on it
-      receiver: (this.opts.busBridge ? cmd.receiver : undefined) ?? duml.TARGET_PACKID,
+      receiver: (this.rawBus ? cmd.receiver : undefined) ?? duml.TARGET_PACKID,
       seq,
       attri,
       cmdSet: cmd.cmdSet,
       cmdId: cmd.cmdId,
       payload: cmd.payload,
     });
-    this.sock.send(bytes, port, this.opts.robotIp);
+    t.write(bytes, port);
     return seq;
   }
 
@@ -206,7 +262,7 @@ export class RobotLink extends EventEmitter {
   /** request with ack matched on seq + bit 7 of attri (§2) */
   request(cmd: duml.Cmd, port = CMD_PORT, timeoutMs = 1500): Promise<duml.Frame> {
     return new Promise((resolve, reject) => {
-      if (!this.sock) return reject(new Error('not connected'));
+      if (!this.transport) return reject(new Error('not connected'));
       const seq = this.send(cmd, duml.ATTRI_ACK_ON_FINISH, port);
       const timer = setTimeout(() => {
         this.pending.delete(seq);
@@ -216,26 +272,17 @@ export class RobotLink extends EventEmitter {
     });
   }
 
-  private onDatagram(msg: Buffer): void {
-    let frames: duml.Frame[];
-    try {
-      frames = duml.decodeAll(new Uint8Array(msg));
-    } catch (e) {
-      this.log('warn', `frame decode: ${(e as Error).message}`);
+  private onFrame(f: duml.Frame): void {
+    if (duml.isAck(f)) {
+      const p = this.pending.get(f.seq);
+      if (p) {
+        clearTimeout(p.timer);
+        this.pending.delete(f.seq);
+        p.resolve(f);
+      }
       return;
     }
-    for (const f of frames) {
-      if (duml.isAck(f)) {
-        const p = this.pending.get(f.seq);
-        if (p) {
-          clearTimeout(p.timer);
-          this.pending.delete(f.seq);
-          p.resolve(f);
-        }
-        continue;
-      }
-      this.onPush(f);
-    }
+    this.onPush(f);
   }
 
   private onPush(f: duml.Frame): void {
@@ -246,7 +293,13 @@ export class RobotLink extends EventEmitter {
       const name = this.subNames.get(msgId ?? -1);
       if (!name) return;
       const data = duml.parseSubject(name, f.payload.subarray(2));
-      if (data !== undefined) this.emit('telemetry', { subject: name, data, ts: Date.now() });
+      if (data !== undefined) {
+        // the FC reports the return_center latch, so trust it over our own
+        // bookkeeping: a previous session (or the DJI app) can leave it set,
+        // and while it is set every 3f/b0 acks retcode 0 and moves nothing
+        if (name === 'gimbalPos') this.returnCenter = (data as { returnCenter?: boolean }).returnCenter === true;
+        this.emit('telemetry', { subject: name, data, ts: Date.now() });
+      }
       return;
     }
     if (f.cmdSet === duml.CMD_SET.RM && [0x2a, 0xb1, 0xb4, 0xb6, 0xb8].includes(f.cmdId)) {
@@ -275,6 +328,9 @@ export class RobotLink extends EventEmitter {
     return this.actionId;
   }
 
+  /** set after a 3f/b2: the FC holds the task open and ignores new 3f/b0s */
+  private returnCenter = false;
+
   /** 3f/21 velocity — fire-and-forget at up to 20 Hz from the client */
   drive(x: number, y: number, zDegPerSec: number): void {
     this.fire(duml.driveSpeed(x, y, zDegPerSec));
@@ -298,11 +354,19 @@ export class RobotLink extends EventEmitter {
   }
 
   async gimbalGoto(opts: Parameters<typeof duml.gimbalGoto>[1]): Promise<void> {
+    // 3f/b2 latches gimbal_pos flags bit 2 (return_center) on hardware, and a
+    // 3f/b0 sent afterwards acks retcode 0 and moves nothing. Only 3f/b2 with
+    // action_ctrl=1 clears it (VERIFIED, NOTES/13 §2.3), so clear it first.
+    if (this.returnCenter) {
+      this.fire(duml.gimbalRecenter(this.nextActionId(), undefined, true));
+      this.returnCenter = false;
+    }
     await this.request(duml.gimbalGoto(this.nextActionId(), opts));
   }
 
   async gimbalRecenter(speed?: number): Promise<void> {
     await this.request(duml.gimbalRecenter(this.nextActionId(), speed));
+    this.returnCenter = true;
   }
 
   async gimbalSuspend(suspend: boolean): Promise<void> {
@@ -350,8 +414,10 @@ export class RobotLink extends EventEmitter {
    * accept per command, and re-arms only after the disconnect + new command.
    */
   startVideo(res: 0 | 1 | 2 = 0): void {
-    if (this.opts.noMedia) {
-      this.log('warn', 'video requested but this firmware has no media service (--no-media)');
+    if (!this.mediaEnabled) {
+      this.log('warn', this.serial
+        ? 'video needs the network media service — not available over the USB/serial transport'
+        : 'video requested but this firmware has no media service (--no-media)');
       return;
     }
     this.wantVideo = true;
@@ -369,7 +435,7 @@ export class RobotLink extends EventEmitter {
   }
 
   startAudio(): void {
-    if (this.opts.noMedia) return;
+    if (!this.mediaEnabled) return;
     this.wantAudio = true;
     void this.armStream('audio');
   }
@@ -445,14 +511,19 @@ export class RobotLink extends EventEmitter {
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.videoSock?.destroy();
     this.audioSock?.destroy();
-    if (this.sock) {
+    if (this.transport) {
       try {
-        this.fire(duml.sdkMode(false)); // note: clears all subscriptions (§5)
-        this.fire(duml.vbusNodeReset(duml.CLIENT_PACKID));
+        // Unsubscribe by hand: on the raw bus a subscription outlives the link,
+        // so a stale msg_id answers the next run's 48/03 with 0x23 and that
+        // subject then streams nothing. 3f/d1 = 0 also clears them (§5).
+        for (const id of this.subNames.keys()) this.fire(duml.vbusUnsubscribe(this.hostPackid, id));
+        this.fire(duml.sdkMode(false));
+        this.fire(duml.vbusNodeReset(this.hostPackid));
       } catch { /* already down */ }
-      this.sock.close();
-      this.sock = null;
+      this.transport.close();
+      this.transport = null;
     }
+    this.subNames.clear();
     for (const p of this.pending.values()) clearTimeout(p.timer);
     this.pending.clear();
     this.state.connected = false;
