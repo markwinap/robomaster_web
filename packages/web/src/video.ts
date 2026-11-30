@@ -12,6 +12,13 @@ export class VideoPipeline {
   private parser = new AnnexBParser();
   private decoder: VideoDecoder | null = null;
   private configured = false;
+  /**
+   * WebCodecs refuses a delta chunk with no key chunk before it, and this stream
+   * has no IDR frames — the only key chunks are the ones the parser prefixes with
+   * SPS+PPS, every 1.8 s. So after a configure, a reset or a decoder error we
+   * drop deltas until one of those arrives.
+   */
+  private waitingForKey = true;
   framesDecoded = 0;
   private lastKeyRequested = 0;
 
@@ -49,11 +56,16 @@ export class VideoPipeline {
       });
       this.decoder.configure({ codec, description, optimizeForLatency: true });
       this.configured = true;
+      this.waitingForKey = true;
     }
 
     for (const c of nalChunks) {
       if (!this.decoder || this.decoder.state !== 'configured') break;
-      // drop deltas until a keyframe arrives after an error/reset
+      if (this.waitingForKey) {
+        if (!c.keyFrame) continue;
+        this.waitingForKey = false;
+      }
+      // drop deltas when the decoder falls behind, but never a key chunk
       if (this.decoder.decodeQueueSize > 24 && !c.keyFrame) continue;
       this.decoder.decode(new EncodedVideoChunk({
         type: c.keyFrame ? 'key' : 'delta',

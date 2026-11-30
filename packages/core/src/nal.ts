@@ -125,6 +125,12 @@ export class AnnexBParser {
 
     const isVcl = type === NAL.SLICE || type === NAL.IDR;
     if (!isVcl) return;
+    // Hold slices until the parameter sets that describe them are known. A VCL
+    // chunk before an SPS+PPS is undecodable by definition — there is no avcC to
+    // configure a decoder with, and WebCodecs rejects a delta chunk that has no
+    // key chunk in front of it. So a stream joined mid-GOP starts at the next
+    // SPS, which on this encoder is the 1.8 s rolling intra refresh.
+    if (!this.sps || !this.pps) return;
 
     const nalus = [...this.pending, nal];
     const key = this.pendingKey || type === NAL.IDR;

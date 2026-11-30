@@ -16,6 +16,8 @@ const parser = new AnnexBParser();
 const tags = new Map<number, { n: number; bytes: number }>();
 const nals = new Map<number, number>();
 let keyFrames = 0;
+let chunks = 0;
+let firstChunkWasKey = false;
 let json = 0;
 ws.on('message', (d: Buffer, isBinary: boolean) => {
   if (!isBinary) {
@@ -29,6 +31,7 @@ ws.on('message', (d: Buffer, isBinary: boolean) => {
   tags.set(tag, t);
   if (tag === 0x00) {
     for (const c of parser.push(new Uint8Array(d.subarray(1)))) {
+      if (chunks++ === 0) firstChunkWasKey = c.keyFrame;
       if (c.keyFrame) keyFrames++;
       let o = 0;
       while (o + 5 <= c.data.length) {
@@ -48,4 +51,7 @@ ws.close();
 console.log('json frames', json);
 for (const [tag, t] of tags) console.log(`tag 0x${tag.toString(16).padStart(2, '0')} ${t.n} frames ${t.bytes} B`);
 console.log('codec', parser.codec, 'keyFrames', keyFrames);
+// joining mid-GOP is the normal case: the browser must never see a delta first,
+// or WebCodecs throws "VideoDecoder needs a key chunk"
+console.log('first chunk', chunks, 'was', firstChunkWasKey ? 'a KEY chunk' : 'a DELTA — decoder would throw');
 console.log('nal types', [...nals.entries()].map(([k, v]) => `${NAL.SPS === k ? 'SPS' : NAL.PPS === k ? 'PPS' : NAL.SLICE === k ? 'SLICE' : NAL.AUD === k ? 'AUD' : k}=${v}`).join(' '));
