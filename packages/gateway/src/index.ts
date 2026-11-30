@@ -12,7 +12,8 @@
  *
  * --serial talks to the robot's USB CDC gadget directly (macOS /dev/cu.usbmodem*,
  * Linux /dev/ttyACM*). That is the one control path every firmware has, so it
- * needs no bridge and no network service; it has no camera stream.
+ * needs no bridge and no network service; it has no camera stream, so pair it
+ * with --swv2 (plus --robot <lan ip>) for video on current firmware.
  *
  * --swv2 is the camera for RECENT firmware. The last public S1 build binds no SDK
  * port at all — no UDP 20020/30030, no TCP 40921/40922 — so the documented media
@@ -60,22 +61,29 @@ if (serialArg) {
   console.error(`serial transport: ${serialPath} (no camera over this path)`);
 }
 
+const robotIp = arg('robot', process.env.ROBOT_IP ?? '192.168.2.1');
 const swV2 = flag('swv2');
-if (swV2 && serialPath) console.error('--swv2 needs the network: the 10607 camera is not reachable over the USB cable');
+if (swV2 && serialPath) {
+  // The cable carries control; 10607 is a network port, so the camera still
+  // needs the robot's LAN address. This is the pairing current firmware wants:
+  // USB control + 10607 camera, with no SDK service anywhere.
+  console.error(`--swv2 + --serial: control on the cable, camera from ${robotIp}:10607 — the robot must also be on the network`);
+}
 
 startGateway({
-  robotIp: arg('robot', process.env.ROBOT_IP ?? '192.168.2.1'),
+  robotIp,
   connection,
   clientPort: Number(arg('udp-port', '10333')),
   wsPort: Number(arg('ws-port', '8080')),
   webDist: path.resolve(here, arg('web', '../../web/dist')),
   // --swv2 replaces the TCP 40921 media path, not the control transport: two
-  // video sources on one binary tag would interleave two encodes.
-  noMedia: flag('no-media') || (swV2 && !serialPath),
+  // video sources on one binary tag would interleave two encodes. (A serial
+  // transport already arms no media — see RobotLink.canArmMedia.)
+  noMedia: flag('no-media') || swV2,
   busBridge: flag('bridge'),
   serialPath,
   serialBaud: Number(arg('baud', '230400')),
-  swV2: { enable: swV2 && !serialPath, ackHz: Number(arg('swv2-ack', '10')), armMedia: flag('swv2-arm') },
+  swV2: { enable: swV2, ackHz: Number(arg('swv2-ack', '10')), armMedia: flag('swv2-arm') },
   swV2Frames: flag('swv2-frames'),
 });
 

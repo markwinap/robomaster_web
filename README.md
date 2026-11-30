@@ -113,10 +113,6 @@ root. The gateway takes it beside whatever control transport you are on:
 npm run start -- --robot 192.168.1.172 --conn sta --bridge --swv2
 ```
 
-`--swv2` implies `--no-media` (one source for the browser's video tag) and leaves
-`--serial` alone, because 10607 is a network path. Measured on hardware over four
-20 s runs: 1 928 packets / 1 006 kbit/s / 566 frames for a manage request alone.
-
 | flag | meaning |
 |---|---|
 | `--swv2` | take video + `40/48` telemetry from UDP 10607 |
@@ -124,12 +120,29 @@ npm run start -- --robot 192.168.1.172 --conn sta --bridge --swv2
 | `--swv2-arm` | also open the app's second link (`0x71ec`) and arm the media host, which returns the `c0/00` camera capability report (model `W0607_1860AC01`); not needed for video |
 | `--swv2-frames` | relay the raw DUML v2 frames to the browser for debugging |
 
+`--swv2` implies `--no-media` (one source for the browser's video tag) and pairs
+with `--serial`, which is the configuration current firmware actually wants:
+control on the USB cable, camera over the network, no SDK service anywhere.
+
+```sh
+npm run start -- --robot 192.168.1.172 --conn sta --serial auto --swv2
+```
+
 No robot on hand? The same mock protocol models the flow control, so the whole
 path is testable offline:
 
 ```sh
 npm run mock:swv2                                  # terminal 1
 npm run start -- --robot 127.0.0.1 --swv2          # terminal 2
+```
+
+To check a real robot without opening a browser, two headless probes ship with
+the gateway — the first drives the media link alone and records the Annex-B, the
+second consumes the WebSocket exactly like the portal does:
+
+```sh
+npm run live:swv2 -- 192.168.1.172 20 10 /tmp/live.h264
+npm run live:ws   -- ws://127.0.0.1:8080/ws 15
 ```
 
 1. Deploy and start the bridge (exposes UDP 20020/30030, relays to the bus):
@@ -279,6 +292,10 @@ research repo (four 20 s sessions, 566 decoded frames, flow control measured
 packet by packet) and pinned byte-for-byte here: a 28 kB video window cut from a
 live session replays through `SwV2MediaLink` into `AnnexBParser` in the test
 suite, against a mock that enforces the same 99-packet window the robot does.
-The gateway's own carrier has not yet been pointed at the robot — that live pass
-is still open. The shooter command path is wired (receiver 2300) but was not
-fired during testing.
+The gateway's own carrier has since run on that robot: 3 804 stream packets /
+5.1 MB in 20 s (~2.0 Mbit/s at 10 acks/s), and the recorded Annex-B decodes to
+576 frames, Main@L4.1, no IDR, intra refresh every 45 frames. End to end through
+the WebSocket with `--serial auto --swv2` and a headless client: 2 673 tag `0x00`
+frames, `avc1.4d6029`, SPS+PPS every 1.8 s, key frames only on those parameter
+sets. The shooter command path is wired (receiver 2300) but was not fired during
+testing.

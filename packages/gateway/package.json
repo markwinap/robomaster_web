@@ -10,6 +10,8 @@
     "start": "node src/index.ts",
     "mock": "node src/mock-robot.ts",
     "mock:swv2": "node src/mock-swv2.ts",
+    "live:swv2": "node tools/live-swv2.ts",
+    "live:ws": "node tools/live-ws.ts",
     "test": "node --test"
   },
   "dependencies": {
