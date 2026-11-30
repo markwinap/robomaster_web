@@ -50,17 +50,26 @@ export function startGateway(opts: GatewayOptions) {
     let p = decodeURIComponent((req.url ?? '/').split('?')[0]!);
     if (p === '/') p = '/index.html';
     const file = path.join(dist, path.normalize(p));
+    // Vite fingerprints its bundle filenames, so those are safe to pin forever.
+    // index.html is the one file that must always be re-fetched: cached, it points
+    // a browser at the previous bundle, which is how a fixed bug stays on screen.
+    const cache = /-[A-Za-z0-9_-]{8}\.(js|css)$/.test(file)
+      ? 'public, max-age=31536000, immutable'
+      : 'no-cache';
     if (!file.startsWith(dist) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
       const fallback = path.join(dist, 'index.html');
       if (fs.existsSync(fallback)) {
-        res.writeHead(200, { 'content-type': 'text/html' });
+        res.writeHead(200, { 'content-type': 'text/html', 'cache-control': cache });
         fs.createReadStream(fallback).pipe(res);
       } else {
         res.writeHead(404); res.end('not found');
       }
       return;
     }
-    res.writeHead(200, { 'content-type': MIME[path.extname(file)] ?? 'application/octet-stream' });
+    res.writeHead(200, {
+      'content-type': MIME[path.extname(file)] ?? 'application/octet-stream',
+      'cache-control': cache,
+    });
     fs.createReadStream(file).pipe(res);
   });
 

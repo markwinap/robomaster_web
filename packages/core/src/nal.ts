@@ -47,7 +47,10 @@ export class AnnexBParser {
     if (this.description) return this.description;
     if (!this.sps || !this.pps) return null;
     const s = this.sps, p = this.pps; // NAL units incl. their 1-byte header
-    const d = new Uint8Array(5 + 1 + 1 + s.length + 1 + 1 + p.length);
+    // The record holds the NAL *payloads*, not the Annex-B headers, so the size
+    // must subtract them: over-allocating leaves trailing zero bytes, and Chrome
+    // rejects the record outright ("Failed to parse avcC").
+    const d = new Uint8Array(5 + 1 + 1 + (s.length - 1) + 1 + 1 + (p.length - 1));
     let o = 0;
     d[o++] = 1;
     d[o++] = s[1]!; // profile_idc

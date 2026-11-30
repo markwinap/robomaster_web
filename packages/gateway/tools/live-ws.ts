@@ -51,6 +51,9 @@ ws.close();
 console.log('json frames', json);
 for (const [tag, t] of tags) console.log(`tag 0x${tag.toString(16).padStart(2, '0')} ${t.n} frames ${t.bytes} B`);
 console.log('codec', parser.codec, 'keyFrames', keyFrames);
+// Chrome refuses a malformed description with "Failed to parse avcC", so the
+// record's exact bytes are part of what a live session has to get right
+console.log('avcC', parser.avcC ? Buffer.from(parser.avcC).toString('hex') : null);
 // joining mid-GOP is the normal case: the browser must never see a delta first,
 // or WebCodecs throws "VideoDecoder needs a key chunk"
 console.log('first chunk', chunks, 'was', firstChunkWasKey ? 'a KEY chunk' : 'a DELTA — decoder would throw');

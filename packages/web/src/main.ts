@@ -20,6 +20,7 @@ const input = new InputController((c) => conn.send(c));
 
 const telemetry: Record<string, any> = {};
 let robotState: Record<string, unknown> = {};
+let videoWasOn = false;
 
 // -------------------------------------------------------------------- log ---
 
@@ -78,7 +79,11 @@ function renderState(): void {
   vt.classList.toggle('active', !!robotState.video);
   const at = $btn('audio-toggle');
   at.classList.toggle('active', !!robotState.audio);
-  if (robotState.video) video.reset();
+  // Reset only when video *turns* on. Doing it on every state message would wipe
+  // the parser's SPS/PPS and the decoder over and over, and this stream's only
+  // key chunks arrive every 1.8 s — the canvas would never get a frame.
+  if (robotState.video && !videoWasOn) video.reset();
+  videoWasOn = !!robotState.video;
 }
 
 // -------------------------------------------------------------- messages -----

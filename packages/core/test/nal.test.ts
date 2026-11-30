@@ -16,15 +16,21 @@ import { AnnexBParser, NAL } from '../src/nal.ts';
 const unhex = (h: string) => Buffer.from(h, 'hex');
 const sc = Buffer.from([0, 0, 0, 1]);
 
-// real parameter sets: SPS header 0x27 (nal_ref_idc 0), Main @ level 4.1
-const SPS = unhex('274d6029da014016e9a808080a000003000200000300781e28454000');
-const PPS = unhex('280206e0472000');
-// two slices from the same frame group: first_mb_in_slice 0, then 1200
+// real parameter sets, exactly as the parser splits them from the wire: SPS
+// header 0x27 (nal_ref_idc 2), Main @ level 4.1. The zero_bytes Annex-B puts
+// before a start code are not part of the NAL, so the SPS is 27 bytes and the
+// PPS 6 — pinning the wrong length here is what hid the avcC bug.
+const SPS = unhex('274d6029da014016e9a808080a000003000200000300781e284540');
+const PPS = unhex('280206e04720');
+// byte-exact prefixes of two real slices from that frame group
 const SLICE_A = unhex('21b020303529bf023d6806b53fffe7089e58118e99aec08f2b0b9f65fbf8837b962a28a2014b698f');
 const SLICE_B = unhex('21005a302030a94dccc19c5778053aac4d9b077a4690d76006e5c9204f0023a9c56d28209efbc9c2');
 // the real AUD from that stream: 09 10 00 00 (the 00 00 01 that follows it in the
 // capture is the next start code, not part of the AUD)
 const AUD = unhex('09100000');
+// AVCDecoderConfigurationRecord for the parameter sets above: no trailing bytes,
+// or Chrome's VideoDecoder refuses it with "Failed to parse avcC"
+const AVC_C = unhex('014d6029ffe11a4d6029da014016e9a808080a000003000200000300781e28454001050206e04720');
 
 const nal = (...units: Buffer[]) => {
   const parts: Buffer[] = [];
@@ -46,7 +52,10 @@ test('a slice before the parameter sets is not emit-able at all', () => {
   assert.equal(out.length, 1, 'the stream opens on the first SPS, not on a mid-GOP slice');
   assert.equal(out[0]!.keyFrame, true);
   assert.equal(p.codec, 'avc1.4d6029', 'Main @ 4.1, straight off the robot encoder');
-  assert.ok(p.avcC, 'SPS+PPS seen → avcC description available for VideoDecoder');
+  const avcC = p.avcC!;
+  assert.equal(Buffer.from(avcC).toString('hex'), AVC_C.toString('hex'),
+    'the avcC record Chrome configures the decoder with — byte exact, no trailing bytes');
+  assert.equal(avcC.length, 40);
 });
 
 test('the batch that carries the SPS never starts on a delta', () => {
