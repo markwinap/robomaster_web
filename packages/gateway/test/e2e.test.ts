@@ -287,3 +287,60 @@ test('the failsafe zeroes a speed the client stopped keeping alive', async () =>
     std.stop();
   }
 });
+
+test('a client that cannot keep a speed alive loses the right to drive', async () => {
+  // The twitching client, on the wire: three lurches (a non-zero 3f/21 that is
+  // never refreshed, each one cancelled by the failsafe) is a client whose
+  // keepalive arrives slower than the staleness window — a background tab whose
+  // timers are clamped does exactly this. Letting it keep latching speeds just
+  // moves the lurching onto the robot, so after three trips in 3 s the gateway
+  // refuses non-zero drive for 2 s. Zeroes are never refused.
+  const std = new MockRobot({ proxy: 30_030, cmd: 20_020, video: 40_921 });
+  await std.start();
+
+  const link = new RobotLink({
+    robotIp: '127.0.0.1',
+    clientPort: 10_344,
+    connection: 1,
+    noMedia: true,
+    subscriptions: { attitude: 10 },
+  });
+  const logs: string[] = [];
+  link.on('log', (e) => logs.push(e.msg));
+
+  try {
+    await link.connect();
+    const speeds: number[][] = [];
+    const tr = linkTransport(link);
+    const orig = tr.write.bind(tr);
+    tr.write = (bytes: Uint8Array, port?: number) => {
+      for (const f of duml.decodeAll(bytes)) {
+        if (f.cmdSet !== 0x3f || f.cmdId !== 0x21) continue;
+        const v = new DataView(f.payload.buffer, f.payload.byteOffset, f.payload.byteLength);
+        speeds.push([v.getFloat32(0, true), v.getFloat32(4, true), v.getFloat32(8, true)]);
+      }
+      orig(bytes, port);
+    };
+
+    for (let i = 0; i < 3; i++) {
+      link.drive(0, 0, 60);
+      await new Promise((r) => setTimeout(r, 900)); // > 500 ms: the failsafe zeroes it
+    }
+    assert.equal(speeds.filter((s) => s[2] === 60).length, 3, 'three lurches went out');
+    assert.ok(logs.some((m) => m.includes('drive failsafe')), 'each lurch warns once');
+    assert.ok(logs.some((m) => m.includes('locked out')), 'three trips in 3 s costs it the drive');
+
+    const seen = speeds.length;
+    link.drive(0, 0, 60);
+    assert.equal(speeds.length, seen, 'a starved client cannot latch a new speed while locked out');
+    link.drive(0, 0, 0);
+    assert.equal(speeds.at(-1)?.[2], 0, 'stopping is never locked out');
+
+    await new Promise((r) => setTimeout(r, 2100));
+    link.drive(0, 0, 60);
+    assert.equal(speeds.at(-1)?.[2], 60, 'drive comes back when the lockout expires');
+  } finally {
+    link.close();
+    std.stop();
+  }
+});

@@ -131,6 +131,16 @@ conn.onJson = (m: ServerMsg) => {
 // ---------------------------------------------------------------- controls ---
 
 $btn('estop').addEventListener('click', () => { input.emergency(); log('warn', 'E-STOP'); });
+
+// A hidden tab cannot maintain the 20 Hz keepalive (browsers throttle background
+// timers), so it stops the robot and stops accepting input. Say so: a portal that
+// silently ignores the keyboard is indistinguishable from a robot that will not move.
+const pausedPill = $<HTMLSpanElement>('input-paused');
+input.onPause = (live) => {
+  pausedPill.hidden = live;
+  log(live ? 'info' : 'warn', live ? 'input live again — tab in foreground'
+    : 'input paused: tab is in the background, robot stopped and keepalive released');
+};
 $btn('video-toggle').addEventListener('click', () =>
   conn.send({ c: 'video', on: !robotState.video, res: $<HTMLSelectElement>('video-res').value }));
 $btn('audio-toggle').addEventListener('click', () => {

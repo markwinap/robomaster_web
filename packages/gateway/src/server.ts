@@ -243,6 +243,8 @@ export function startGateway(opts: GatewayOptions) {
     ws.on('message', (raw: Buffer) => {
       let m: Record<string, unknown>;
       try { m = JSON.parse(raw.toString()); } catch { return; }
+      if (process.env.RMW_TAP_WS && typeof m.c === 'string')
+        console.log(`${new Date().toISOString().slice(11, 23)} WS  ${raw.toString()}`);
       handle(m, ws);
     });
   });

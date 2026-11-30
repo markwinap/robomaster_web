@@ -98,6 +98,8 @@ export class RobotLink extends EventEmitter {
   private driveActive = false;
   private lastGimbalAt = 0;
   private gimbalActive = false;
+  private driveFailsafeLogged = false;
+  private gimbalFailsafeLogged = false;
   private videoSock: net.Socket | null = null;
   private audioSock: net.Socket | null = null;
   private wantVideo = false;
@@ -257,6 +259,9 @@ export class RobotLink extends EventEmitter {
       payload: cmd.payload,
     });
     t.write(bytes, port);
+    if (process.env.RMW_TAP_OUT)
+      console.log(`${new Date().toISOString().slice(11, 23)} OUT ${cmd.cmdSet.toString(16)}/${cmd.cmdId.toString(16)} `
+        + `seq ${seq} len ${cmd.payload.length} ` + Buffer.from(cmd.payload).toString('hex'));
     return seq;
   }
 
@@ -293,6 +298,9 @@ export class RobotLink extends EventEmitter {
 
   private onPush(f: duml.Frame): void {
     const key = `${f.cmdSet.toString(16)}/${f.cmdId.toString(16)}`;
+    if (process.env.RMW_TAP_IN && f.cmdSet !== duml.CMD_SET.VBUS)
+      console.log(`IN  ${key} seq ${f.seq} attri 0x${f.attri.toString(16)} len ${f.payload.length} `
+        + Buffer.from(f.payload).toString('hex'));
     if (f.cmdSet === duml.CMD_SET.VBUS && f.cmdId === 0x08) {
       // 48/08 push: sub_mode, msg_id, then subject bytes — dispatch by msg_id
       const msgId = f.payload[1];
@@ -339,6 +347,10 @@ export class RobotLink extends EventEmitter {
 
   /** 3f/21 velocity — fire-and-forget at up to 20 Hz from the client */
   drive(x: number, y: number, zDegPerSec: number): void {
+    // A starved client is not allowed to latch a speed (see the failsafe block):
+    // its keepalive cannot hold one, so every non-zero frame it sends becomes a
+    // lurch the gateway has to cancel half a second later. Zeros always pass.
+    if ((x !== 0 || y !== 0 || zDegPerSec !== 0) && Date.now() < this.driveLockedUntil) return;
     this.fire(duml.driveSpeed(x, y, zDegPerSec));
     this.lastDriveAt = Date.now();
     this.driveActive = x !== 0 || y !== 0 || zDegPerSec !== 0;
@@ -504,20 +516,64 @@ export class RobotLink extends EventEmitter {
 
   // ----------------------------------------------------------- failsafe ----
 
+  /**
+   * A client whose keepalive arrives slower than the 500 ms staleness window
+   * cannot drive this robot safely. The FC latches every 3f/21, so the chassis
+   * gets a lurch, a gateway zero, then another lurch on the client's next tick:
+   * that is what "the chassis is twitching to one side" looks like on the wire,
+   * and it was measured here as bursts of three z=60 frames with a zero between
+   * them (2026-11-29, `RMW_TAP_OUT=1`).
+   *
+   * The usual cause is a background tab: browsers clamp timers in hidden pages,
+   * so a 50 ms tick fires in bursts of two or three and then not for a second.
+   * The portal now stops driving when it goes hidden, but the gateway cannot
+   * rely on any browser behaving. Three staleness trips inside 3 s therefore
+   * locks out non-zero drive for 2 s. Zero commands are never locked out — only
+   * the half that can hurt.
+   */
+  private driveTrips: number[] = [];
+  private driveLockedUntil = 0;
+
   private startFailsafe(): void {
     this.failsafeTimer = setInterval(() => {
       // 3f/21 and 04/0c are both latched by the FC, which never times them out
       // (NOTES/13 §5.1), so a client that stops talking leaves the robot moving.
       // A client that sends its keepalive at 20 Hz never trips this; if it does
       // fire, the robot was left driving on a command nobody was maintaining.
-      if (this.driveActive && Date.now() - this.lastDriveAt > 500) {
+      //
+      // A slow client trips this every pass and re-latches on its next tick, and
+      // that loop is the twitching robot: a few degrees of rotation, a stop,
+      // another lurch. The warning is edge-triggered so the log says "once per
+      // incident" rather than four times a second about it.
+      const now = Date.now();
+      if (this.driveActive && now - this.lastDriveAt > 500) {
         this.drive(0, 0, 0);
-        this.log('warn', 'drive failsafe: zeroed a stale 3f/21 — client keepalive stopped');
+        if (!this.driveFailsafeLogged) {
+          this.log('warn', 'drive failsafe: zeroed a stale 3f/21 — client keepalive stopped');
+          this.driveFailsafeLogged = true;
+        }
+        this.driveTrips = this.driveTrips.filter((t) => now - t < 3000);
+        this.driveTrips.push(now);
+        if (this.driveTrips.length >= 3) {
+          this.driveLockedUntil = now + 2000;
+          this.driveTrips = [];
+          this.log('warn', 'drive locked out for 2 s: 3 stale 3f/21 in 3 s — this client cannot keep a latched speed alive');
+        }
       }
-      if (this.gimbalActive && Date.now() - this.lastGimbalAt > 500) {
+      if (this.gimbalActive && now - this.lastGimbalAt > 500) {
         this.gimbalSpeed(0, 0, 0);
-        this.log('warn', 'gimbal failsafe: zeroed a stale 04/0c — client keepalive stopped');
+        if (!this.gimbalFailsafeLogged) {
+          this.log('warn', 'gimbal failsafe: zeroed a stale 04/0c — client keepalive stopped');
+          this.gimbalFailsafeLogged = true;
+        }
       }
+      // a client that came back with a fresh non-zero command clears the warning
+      // edge. The trip list and the lockout are not cleared here: the trips age
+      // out on their own 3 s window and the lock is a fixed 2 s penalty, so a
+      // client that lurches (fresh for a moment, then silent) cannot dodge it by
+      // sending a zero between lurches
+      if (now - this.lastDriveAt < 500) this.driveFailsafeLogged = false;
+      if (now - this.lastGimbalAt < 500) this.gimbalFailsafeLogged = false;
     }, 250);
   }
 
@@ -532,6 +588,13 @@ export class RobotLink extends EventEmitter {
     if (this.hbTimer) clearInterval(this.hbTimer);
     if (this.failsafeTimer) clearInterval(this.failsafeTimer);
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    // Zero anything latched before the session goes away. The FC never times a
+    // 3f/21 or 04/0c out (§5.1), so a gateway that exits mid-command would
+    // otherwise hand the robot a speed with nothing left to cancel it.
+    try {
+      if (this.driveActive) this.drive(0, 0, 0);
+      if (this.gimbalActive) this.gimbalSpeed(0, 0, 0);
+    } catch { /* transport already down */ }
     this.videoSock?.destroy();
     this.audioSock?.destroy();
     if (this.transport) {

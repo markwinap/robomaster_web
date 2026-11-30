@@ -70,7 +70,7 @@ if (swV2 && serialPath) {
   console.error(`--swv2 + --serial: control on the cable, camera from ${robotIp}:10607 — the robot must also be on the network`);
 }
 
-startGateway({
+const gateway = startGateway({
   robotIp,
   connection,
   clientPort: Number(arg('udp-port', '10333')),
@@ -88,5 +88,13 @@ startGateway({
 });
 
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
-  process.on(sig, () => { console.log('\nshutting down'); process.exit(0); });
+  process.on(sig, () => {
+    // gateway.close() -> link.close(), which zeroes the latched 3f/21 and 04/0c
+    // before the session goes away. Exiting without it leaves the robot driving
+    // at the last speed it was told: the FC never times those out, and the
+    // session dying on heartbeat silence does not stop them either.
+    console.log('\nshutting down');
+    try { gateway.close(); } catch { /* already down */ }
+    process.exit(0);
+  });
 }

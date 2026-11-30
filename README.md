@@ -162,6 +162,19 @@ plus recenter, and with `--rotate <deg/s>` a chassis rotation in place.
 npm run live:actuate -- ws://127.0.0.1:8080/ws --yes --rotate 20 --seconds 1
 ```
 
+When the robot moves in a way nobody is commanding, the gateway can print the
+wire itself. All three taps are env-gated and off by default:
+
+```sh
+RMW_TAP_OUT=1 RMW_TAP_IN=1 RMW_TAP_WS=1 npm run start -- --serial auto --swv2
+```
+
+`RMW_TAP_OUT` prints every DUML frame the gateway sends (opcode, seq, payload
+hex), `RMW_TAP_IN` every unsolicited frame it receives, `RMW_TAP_WS` every
+command a browser sends. Timestamps are on all three, which is what makes a
+timing fault visible: a portal that should send `3f/21` at 20 Hz and instead
+sends three frames, a gap, three more, is a throttled page, not a confused FC.
+
 When the transport looks clean and the portal still shows nothing, split the two
 possible faults: record the exact binary frames a running gateway puts on the
 WebSocket, then replay them through the portal's own parser and decoder in a
@@ -200,7 +213,11 @@ npm run probe:portal -- /tmp/live.h264 /tmp/probe.html /tmp/wire.json
 | Space / click FIRE | gel blaster |
 | gamepad | left stick drive · right stick turret · RT fire |
 | R | recenter gimbal |
-| E-STOP button / window blur | immediate zero velocity + zero turret |
+| E-STOP button / window blur / tab hidden | immediate zero velocity + zero turret |
+
+A hidden tab is not a controller: while the page is in the background the portal
+stops the robot, refuses keyboard and gamepad input, and shows an *input paused*
+pill. It resumes when the tab comes back to the foreground.
 
 Panels: robot mode (free / gimbal-lead / chassis-lead), gimbal goto & suspend,
 shooter (gel/IR, ×1–15), gun LED, all six chassis LED components (on/pulse/
@@ -211,24 +228,38 @@ telemetry HUD (attitude, velocity, gimbal angles, battery, TOF distances, ESC).
 
 The wire protocol has **no watchdog** — a dead client leaves the robot driving.
 `3f/21` (chassis) and `04/0c` (turret) are both latched: the FC keeps running at
-whatever speed it was last told, forever (`NOTES/13` §5.1). Three layers
-compensate:
+whatever speed it was last told, forever (`NOTES/13` §5.1). That latch even
+outlives the session: SIGKILL the gateway mid-command and a fresh session 13 s
+later still reported the wheels turning (−35 rpm on all four, `esc`) — the
+session dying on heartbeat silence clears nothing. Four layers compensate:
 
 1. the browser re-sends **both** velocities at 20 Hz while input is active and
    sends an explicit zero the instant input goes idle, on blur, on E-STOP, on
-   gamepad unplug. A turret want also expires after 120 ms, so a pointer that
-   stops moving stops the turret rather than driving it into its endstop;
+   gamepad unplug, and on `visibilitychange` — a hidden tab is disabled outright
+   and shows a red *input paused* pill, because a background page cannot hold a
+   20 Hz keepalive (browsers clamp background timers); a turret want also expires
+   after 120 ms, so a pointer that stops moving stops the turret rather than
+   driving it into its endstop;
 2. the gateway zeroes velocity and turret speed if the last command of either is
    >500 ms stale while non-zero, and zeroes everything when the last browser
    disconnects;
-3. the robot session dies on 3 s of heartbeat silence — the gateway's 1 Hz
-   heartbeat keeps it alive, and its absence is itself a failsafe.
+3. the gateway zeroes anything latched **on its own way out** — `close()`, and
+   SIGINT/SIGTERM in `index.ts` — since layer 4 does not do it for it;
+4. the robot session dies on 3 s of heartbeat silence, which stops telemetry and
+   SDK mode but, as measured above, **not** a latched speed.
+
+A client that cannot keep up is not allowed to drive at all: three staleness
+zeroes inside 3 s locks non-zero `3f/21` out for 2 s and says so in the log.
+Zeroes are never refused, so a laggy client can always stop the robot.
 
 Send-on-change is not enough for either channel, and getting that wrong is
 visible: the command dies 500 ms after it is sent, so the robot lurches on every
 input change and stops again — a chassis that looks like it is twitching to one
-side. The portal's drive readout shows the vector being sent, which is how you
-tell a stuck key from a stuck robot.
+side. That is not a hypothetical: it is exactly what a hidden portal tab holding
+`Q` does, and the tap output shows it as three `3f/21` frames with `z=60.0`
+(`000000000000000000007042`), a gateway zero, then three more. The portal's drive
+readout shows the vector being sent, which is how you tell a stuck key from a
+stuck robot.
 
 ## Layout
 
@@ -409,3 +440,14 @@ parameter-set switch logged once. The same recorded wire decodes in both
 platform decoders — 179 chunks fed, 179 frames, no errors, Chromium and Safari
 27.2. The shooter command path is wired (receiver 2300) but was not fired during
 testing.
+
+The control surface then had a safety pass, prompted by the chassis twitching left
+on its own. The cause was a hidden portal tab: a background page cannot hold the
+20 Hz keepalive (browsers clamp its timers), so its `3f/21` frames arrived in
+bursts of three with the gateway's staleness zero between them — a lurch, a stop,
+a lurch. The portal now stops the robot and refuses input while hidden (with an
+*input paused* pill), the gateway locks out a client that trips staleness three
+times in three seconds, and the gateway zeroes latched velocities on its own way
+out. That last one was measured necessary rather than assumed: SIGKILLing the
+gateway mid-command left the robot turning — `esc.rpm` ≈ −35 on all four wheels —
+when a fresh session opened 13 s later.

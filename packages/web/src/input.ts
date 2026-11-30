@@ -37,6 +37,8 @@ export class InputController {
   speedLimit = 1.5;
   gimbalSpeed = 45;
   enabled = true;
+  /** told when input goes live / paused (tab visibility), for the portal's banner */
+  onPause?: (live: boolean) => void;
 
   constructor(private send: Sender) {}
 
@@ -44,6 +46,19 @@ export class InputController {
     window.addEventListener('keydown', (e) => this.onKey(e, true));
     window.addEventListener('keyup', (e) => this.onKey(e, false));
     window.addEventListener('blur', () => { this.keys.clear(); this.emergency(); });
+    // A hidden tab cannot keep the 20 Hz keepalive alive: browsers throttle timers
+    // in background tabs, and Safari clamps setInterval to roughly 1 Hz. The
+    // gateway's 500 ms staleness zero then cuts every command off, and the next
+    // tick re-latches it — a robot that rotates a few degrees, stops, and lurches
+    // again, which is what looks like the chassis twitching to one side. So a
+    // hidden page stops and stops accepting input; it does not get to drive a
+    // robot it cannot keep talking to.
+    document.addEventListener('visibilitychange', () => {
+      const hidden = document.visibilityState === 'hidden';
+      this.enabled = !hidden;
+      if (hidden) { this.keys.clear(); this.emergency(); }
+      this.onPause?.(!hidden);
+    });
     window.addEventListener('gamepadconnected', (e) => { this.padIndex = (e.gamepad as Gamepad).index; });
     window.addEventListener('gamepaddisconnected', () => { this.padIndex = null; this.emergency(); });
 
@@ -71,11 +86,11 @@ export class InputController {
   }
 
   private onKey(e: KeyboardEvent, down: boolean): void {
-    // Only keydown is filtered by focus. Filtering keyup too leaves a key stuck in
-    // the set when focus moves into the resolution select (or any form control)
-    // while the key is held — and a stuck Q/E is a chassis that rotates forever,
-    // because the FC never times a speed command out.
-    if (down && (e.target as HTMLElement)?.tagName?.match(/INPUT|SELECT|TEXTAREA/)) return;
+    // Only keydown is filtered — by focus, and by `enabled` (a hidden tab). Filtering
+    // keyup too leaves a key stuck in the set when focus moves into the resolution
+    // select (or any form control) while the key is held — and a stuck Q/E is a
+    // chassis that rotates forever, because the FC never times a speed command out.
+    if (down && ((this.enabled === false) || (e.target as HTMLElement)?.tagName?.match(/INPUT|SELECT|TEXTAREA/))) return;
     if (down) {
       this.keys.add(e.code);
       if (e.code === 'Space' && !e.repeat && this.enabled) this.fire('gel');
