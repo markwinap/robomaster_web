@@ -366,7 +366,12 @@ suite, against a mock that enforces the same 99-packet window the robot does.
 The gateway's own carrier has since run on that robot: 3 804 stream packets /
 5.1 MB in 20 s (~2.0 Mbit/s at 10 acks/s), and the recorded Annex-B decodes to
 576 frames, Main@L4.1, no IDR, intra refresh every 45 frames. End to end through
-the WebSocket with `--serial auto --swv2` and a headless client: 2 673 tag `0x00`
-frames, `avc1.4d6029`, SPS+PPS every 1.8 s, key frames only on those parameter
-sets. The shooter command path is wired (receiver 2300) but was not fired during
+the WebSocket with `--serial auto --swv2` and a headless client: 3 379 tag `0x00`
+frames / 4.7 MB in 15 s (~2.4 Mbit/s), `avc1.4d6029`, and the first chunk a key
+chunk — the gateway's seed, since nothing the robot sends can open a decoder.
+The portal itself now renders that session: 442 frames in 15 s with live
+telemetry beside it, one WiFi gap (9 packets) survived, and the seed → stream
+parameter-set switch logged once. The same recorded wire decodes in both
+platform decoders — 179 chunks fed, 179 frames, no errors, Chromium and Safari
+27.2. The shooter command path is wired (receiver 2300) but was not fired during
 testing.
