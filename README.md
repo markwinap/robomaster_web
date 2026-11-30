@@ -153,6 +153,15 @@ npm run live:swv2 -- 192.168.1.172 20 10 /tmp/live.h264
 npm run live:ws   -- ws://127.0.0.1:8080/ws 15
 ```
 
+Actuation is checked the same way, and the probe reads the robot's telemetry back
+instead of trusting acks — `3f/21` is never ACKed at all. It refuses to run
+without `--yes`, because it moves a physical robot: LEDs, a relative gimbal move
+plus recenter, and with `--rotate <deg/s>` a chassis rotation in place.
+
+```sh
+npm run live:actuate -- ws://127.0.0.1:8080/ws --yes --rotate 20 --seconds 1
+```
+
 When the transport looks clean and the portal still shows nothing, split the two
 possible faults: record the exact binary frames a running gateway puts on the
 WebSocket, then replay them through the portal's own parser and decoder in a
@@ -264,7 +273,18 @@ packages/web       Vite + vanilla TS portal. WebCodecs pipeline, Web Audio,
   over this (everything to 0x09), on the bus path you must get it right; the
   gateway switches framing automatically with `--bridge`
 - **drive is silently ignored until the chassis is in SDK work mode** — the
-  gateway sends `3f/19 = 1` (receiver 306) at connect
+  gateway sends `3f/19 = 1` (receiver 306) at connect, on **every** transport.
+  It used to be bus-only, because DJI's own client never sends it over the
+  network path and `3f/46` was assumed to cover it; on the USB gadget that
+  assumption measured false — a session with `3f/d1 = 1` and no `3f/19` moved
+  nothing through a 25 deg/s `3f/21` burst. Note the robot still reports
+  `chassisMode {sdkCurType: 0}` afterwards, so that subject is not a usable
+  confirmation either
+- **`velocity.vgz` is dead on fw 00.06.0521**: the subject is published at 10 Hz
+  with every field present, but the yaw rate stays `0.0` while the robot turns —
+  a 90 deg/s `3f/21` burst moved `attitude.yaw` 105° and peaked `esc.rpm` at 110
+  with `vgz` at zero throughout. Prove chassis motion with `esc.rpm` and
+  `attitude.yaw`, never with `velocity` (`tools/live-actuate.ts --rotate`)
 - **`3f/21` and `04/0c` are latched and never timed out by the robot**: it drives
   at the last speed it was told, forever (`NOTES/13` §5.1 — DJI's `timeout=` on
   `drive_speed` is a *client-side* timer). So a client must keep the command
@@ -354,9 +374,19 @@ And for the 10607 `sw_v2_proto` media carrier:
 Works end-to-end against the mock robot (`npm test`) **and against a real S1**
 (fw 00.06.0521, STA). Two transports are hardware-verified: the bus bridge over
 the network, and the USB gadget with `--serial` — handshake, telemetry
-(attitude/velocity/gimbal/ESC/battery/TOF at 10 Hz), drive, gimbal goto +
-velocity + recenter, and LEDs. Video is unavailable on that firmware's SDK ports,
-so control runs with `--no-media` and the camera comes from `--swv2`.
+(attitude/velocity/gimbal/ESC/battery/TOF at 10 Hz), and actuation. On the cable
+that actuation was re-proven command by command against the robot's own
+telemetry rather than against acks: `gimbal_goto` pitch −10° relative moved
+`gimbalPos.pitch` −3.4° → −13.4° and `gimbal_recenter` brought it back, a
+`3f/21` burst turned `attitude.yaw` 105° with `esc.rpm` peaking at 110, and
+`3f/20` wheel targets of 60 rpm produced 88 rpm against an idle baseline of
+under 20. LEDs (steady / breath / scroll / gun LED) were sent and never nacked,
+which is the whole claim available: the robot keeps no LED state on the wire.
+Two prerequisites fell out of that run and are now in the gateway unconditionally:
+`3f/19` chassis work mode on every transport, and the knowledge that
+`velocity.vgz` reports 0.0 even while the robot turns. Video is unavailable on
+that firmware's SDK ports, so control runs with `--no-media` and the camera comes
+from `--swv2`.
 
 The 10607 camera path is hardware-verified with the reference client in the
 research repo (four 20 s sessions, 566 decoded frames, flow control measured

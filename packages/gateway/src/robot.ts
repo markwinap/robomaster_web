@@ -174,16 +174,20 @@ export class RobotLink extends EventEmitter {
     this.state.sdkMode = true;
 
     // [4b] chassis SDK work mode — the FC ignores drive frames without it.
-    // 3f/19 to the chassis host (gen-A rm_ctrl.py:355). The stock network
-    // proxy never sees this cmd from DJI's client (3f/46 covers it), so only
-    // send it when we are talking to the raw bus.
-    if (this.rawBus) {
-      try {
-        const wm = await this.request(duml.chassisWorkMode(1));
-        if (wm.payload[0] !== 0) this.log('warn', `3f/19 work mode retcode ${wm.payload[0]}`);
-      } catch (e) {
-        this.log('warn', `3f/19 work mode: ${(e as Error).message}`);
-      }
+    // 3f/19 to the chassis host (gen-A rm_ctrl.py:355). On the raw bus this is
+    // the only way in. On the other transports it looks redundant, because
+    // DJI's own client never sends it there and 3f/46 is supposed to cover it —
+    // that assumption was measured and is wrong: a serial session with 3f/d1
+    // set still reported chassisMode {sdkCurType: 0}, and a 20 deg/s 3f/21
+    // burst moved nothing (peak |vgz| 0.0 over the whole burst) while gimbal
+    // commands on the same session worked. So ask on every transport, and treat
+    // a refusal as a warning rather than a failed session: everything except
+    // the chassis still works without it.
+    try {
+      const wm = await this.request(duml.chassisWorkMode(1));
+      if (wm.payload[0] !== 0) this.log('warn', `3f/19 work mode retcode ${wm.payload[0]}`);
+    } catch (e) {
+      this.log('warn', `3f/19 work mode: ${(e as Error).message} — chassis commands will be dropped`);
     }
 
     // identity (best effort)
