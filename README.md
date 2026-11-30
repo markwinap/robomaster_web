@@ -47,7 +47,15 @@ firmware-specific hacks:
 
 - **WiFi AP mode** (robot's own hotspot): `--robot 192.168.2.1 --conn ap`
 - **USB / RNDIS**: interface gets 192.168.42.x → `--robot 192.168.42.2 --conn rndis`
-- **STA mode**: discover via UDP 40927 SN broadcast, then `--robot <ip> --conn sta`
+- **STA mode**: discover via UDP 40927 SN broadcast, then `--robot <ip> --conn sta`.
+  Do **not** use `ping` to tell whether the robot is up — this firmware answers no
+  ICMP at all, so a 100 %-loss ping is compatible with a robot that is streaming
+  video. The SN advertisement is the liveness test:
+
+  ```sh
+  # prints e.g. <- ('192.168.1.172', 56789) '159CG9B00504BN'
+  ../dji_robomaster_re/tools/probe_robot_surface.py bcast
+  ```
 
 Make sure no DJI app is connected — the SDK slot is exclusive. The gateway
 re-dials with backoff, keeps a 1 Hz heartbeat, and re-arms subscriptions after
@@ -277,6 +285,9 @@ And for the 10607 `sw_v2_proto` media carrier:
 - `link_id` is an **opaque tag the robot echoes and never validates** — the
   reference client's `LINK_ID = 0x441d` is byte-swapped against the app's wire
   `44 1d` and still streams, because the session is only self-consistent
+- **the robot is silent, not absent**: it answers no ICMP, so `ping` shows 100 %
+  loss even while 10607 is serving video. Its SN broadcast on UDP 40927 is the
+  only unprompted advertisement, and it is what STA discovery keys on
 
 ## Status
 

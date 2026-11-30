@@ -203,11 +203,23 @@ export function startGateway(opts: GatewayOptions) {
 
   // connect to the robot with backoff; survives robot reboots
   let attempt = 0;
+  let hintedSilent = false;
+  // A timeout means the robot never answered, which is not the same as being
+  // down: this firmware answers no ICMP at all, so ping proves nothing. The one
+  // thing the robot advertises unprompted is its SN on UDP 40927.
+  const hintIfSilent = (what: string) => {
+    if (opts.serialPath || hintedSilent || !/timeout|no manage ack/.test(what)) return;
+    hintedSilent = true;
+    console.log(`hint: ${opts.robotIp} is silent, which does not mean it is off — this firmware answers no `
+      + `ICMP, so ping proves nothing. Confirm it is up by its UDP 40927 SN broadcast `
+      + `(dji_robomaster_re: tools/probe_robot_surface.py bcast), and check the SN it carries is the robot you expect.`);
+  };
   const dial = () => {
     if (link.closed) return;
     link.connect().catch((e) => {
       const delay = Math.min(15_000, 1000 * 2 ** Math.min(attempt++, 4));
       console.log(`robot connect failed: ${(e as Error).message} — retry in ${delay}ms`);
+      hintIfSilent((e as Error).message);
       broadcastJson({ t: 'log', level: 'warn', msg: `connect failed: ${(e as Error).message}`, ts: Date.now() });
       setTimeout(dial, delay);
     });
@@ -222,6 +234,7 @@ export function startGateway(opts: GatewayOptions) {
     media.start().catch((e) => {
       const delay = Math.min(15_000, 1000 * 2 ** Math.min(mediaAttempt++, 4));
       console.log(`sw_v2 open failed: ${(e as Error).message} — retry in ${delay}ms`);
+      hintIfSilent((e as Error).message);
       setTimeout(openMedia, delay);
     });
   };
