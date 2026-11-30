@@ -153,6 +153,17 @@ npm run live:swv2 -- 192.168.1.172 20 10 /tmp/live.h264
 npm run live:ws   -- ws://127.0.0.1:8080/ws 15
 ```
 
+When the transport looks clean and the portal still shows nothing, split the two
+possible faults: record the exact binary frames a running gateway puts on the
+WebSocket, then replay them through the portal's own parser and decoder in a
+headless browser. Frames that decode in the probe but not in the portal are a
+portal fault; frames that fail in both are a wire fault.
+
+```sh
+npm run wire:record  -- ws://127.0.0.1:8080/ws 8000 /tmp/wire.json
+npm run probe:portal -- /tmp/live.h264 /tmp/probe.html /tmp/wire.json
+```
+
 1. Deploy and start the bridge (exposes UDP 20020/30030, relays to the bus):
    ```sh
    tools/deploy-bridge.sh 192.168.1.172   # pushes tools/duml_bus_bridge.py, daemonizes it
@@ -295,10 +306,35 @@ And for the 10607 `sw_v2_proto` media carrier:
   gateway concatenates, the browser's `AnnexBParser` splits
 - **the encoder emits no IDR frames**: 45-frame rolling intra refresh, with
   SPS/PPS (headers `0x27`/`0x28` — `nal_ref_idc` 0, not the usual `0x67`) every
-  1.8 s. A stream joined mid-GOP decodes to nothing until the next parameter
-  set, so the gateway drops bytes until it sees an SPS, and the browser's
-  `keyFrame` only fires on those SPS/PPS-prefixed slices — that 1.8 s is the
-  resync cost
+  1.8 s. Every chunk on the wire is a P-slice, and no browser will begin with
+  one: Chromium's WebCodecs validator throws on the chunk, Safari's decoder dies
+  with `Decoder failure`. So the gateway supplies the missing random-access
+  point — one IDR from a real encoder, prefixed to the stream (`gateway/src/
+  seed.ts`) — and the browser's `keyFrame` means only "this chunk carries a real
+  IDR". A hand-written IDR is legal H.264 and libavcodec decodes it, but both
+  browsers decode through VideoToolbox, which answers `kVTVideoDecoderBadDataErr`
+  (-12909); same parameter sets, same robot access units behind it, only the IDR
+  differs: hand-written 0 frames, libx264 41
+- **a seeded stream needs the stream's own parameter sets behind the seed**: the
+  seed is libx264 High@4.1, the robot encodes Main@4.1, and a robot slice fed
+  while the seed's sets are in force is described by sets it was not encoded
+  with. Measured on the live capture: 192 chunks fed that way, 0 frames,
+  `Decoding error`; the same stream with its own sets in front of them, 174
+  chunks, 174 frames, no error. The gateway tracks the stream's sets
+  (`ParameterSetTracker`) and appends them to every seed frame, then drops
+  through the next AUD — the seed lands in the middle of a picture, and Annex-B
+  gives the browser no way to know, so the picture's tail would otherwise be
+  parsed as part of the PPS in front of it
+- **one chunk per access unit, delimited by the AUD** the encoder writes in
+  front of every picture (576 AUDs for 576 units). A picture is 3–5 slice NALs
+  and WebCodecs wants them in one chunk: feeding the extra slices as separate
+  chunks is fatal on both platform decoders — verified against the live bytes,
+  grouped 21 frames, split 0 frames plus `Decoding error.`
+- **`avcC` must be the shape ffmpeg writes, not the shape the spec describes**:
+  16-bit `spsLength`/`ppsLength`, and each record *includes* its `nal_unit()`
+  header byte, which the length counts. The spec-shaped 8-bit record gives
+  `isConfigSupported=false`; a header-less record gives `An EncodedVideoChunk
+  was marked as type key but wasn't a key frame`
 - `link_id` is an **opaque tag the robot echoes and never validates** — the
   reference client's `LINK_ID = 0x441d` is byte-swapped against the app's wire
   `44 1d` and still streams, because the session is only self-consistent

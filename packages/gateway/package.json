@@ -12,6 +12,8 @@
     "mock:swv2": "node src/mock-swv2.ts",
     "live:swv2": "node tools/live-swv2.ts",
     "live:ws": "node tools/live-ws.ts",
+    "wire:record": "node tools/ws-record.ts",
+    "probe:portal": "node tools/video-portal-probe.ts",
     "test": "node --test"
   },
   "dependencies": {

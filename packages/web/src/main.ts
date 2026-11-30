@@ -14,7 +14,10 @@ const $btn = (id: string) => $<HTMLButtonElement>(id);
 
 const conn = new GatewayConn();
 const canvas = $<HTMLCanvasElement>('video');
-const video = new VideoPipeline(canvas, (m) => log('warn', m));
+const video = new VideoPipeline(canvas, (m) => log('warn', m),
+  // this stream carries no IDR, so a decoder that restarts has to be handed the
+  // gateway's seed — it will never see a key chunk from the robot itself
+  () => conn.send({ c: 'video_seed' }));
 const audio = new AudioPipeline();
 const input = new InputController((c) => conn.send(c));
 
@@ -44,7 +47,10 @@ function renderHud(): void {
   const t = telemetry.tof;
   if (t) lines.push(`tof ${t.sensors.map((s: any) => `${(s.distanceMm / 100).toFixed(2)}m`).join(' · ')}`);
   lines.push(`${video.framesDecoded} frames${video.gaps ? ` · ${video.gaps} gap(s)` : ''}`
-    + `${video.decodeErrors ? ` · ${video.decodeErrors} decoder error(s)` : ''}`);
+    + `${video.decodeErrors ? ` · ${video.decodeErrors} decoder error(s)` : ''}`
+    + `${video.seedsRequested ? ` · ${video.seedsRequested} seed(s) requested` : ''}`
+    + `${video.paramSwitches ? ` · sets switched in-band ×${video.paramSwitches}` : ''}`
+    + `${video.rejected ? ` · ${video.rejected} chunk(s) refused by the browser` : ''}`);
   hud.textContent = lines.join('\n');
 
   if (b) $<HTMLSpanElement>('battery').textContent = `🔋 ${b.percent}%`;

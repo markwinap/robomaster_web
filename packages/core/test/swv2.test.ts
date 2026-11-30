@@ -203,7 +203,8 @@ test('type-2 video has no per-packet framing: a NAL straddles the boundary', () 
   const parser = new AnnexBParser();
   const chunks = [...parser.push(a.video!), ...parser.push(b.video!), ...parser.flush()];
   assert.equal(chunks.length, 1, 'one VCL access unit, not two halves');
-  assert.ok(chunks[0]!.keyFrame, 'SPS/PPS refresh is what the parser calls a key frame');
+  assert.equal(chunks[0]!.keyFrame, false,
+    'SPS/PPS in front of a P-slice is not a key frame — only an IDR opens a decoder');
   assert.equal(parser.codec, 'avc1.420029');
   assert.ok(parser.avcC);
 });

@@ -17,6 +17,8 @@
     "mock:swv2": "npm run mock:swv2 -w @rmw/gateway",
     "live:swv2": "npm run live:swv2 -w @rmw/gateway --",
     "live:ws": "npm run live:ws -w @rmw/gateway --",
+    "wire:record": "npm run wire:record -w @rmw/gateway --",
+    "probe:portal": "npm run probe:portal -w @rmw/gateway --",
     "start": "npm run start -w @rmw/gateway --"
   }
 }

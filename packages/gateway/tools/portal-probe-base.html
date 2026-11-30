@@ -1,0 +1,82 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>pending</title>
+<body><pre id="out"></pre>
+<script>
+// FRAMES: the WS binary payloads the gateway puts on the wire, in arrival order
+// (the first one is the seed). CHUNKS: what @rmw/core makes of them, for reference.
+const log = (m) => { document.getElementById('out').textContent += m + '\n'; };
+const unhex = (h) => Uint8Array.from(h.match(/../g).map((x) => parseInt(x, 16)));
+
+/**
+ * VideoPipeline.push, transcribed: configure from the first chunk, waitingForKey,
+ * decode with the portal's timestamp expression. opts.stamp picks the timestamp
+ * source so the one thing that differs from the passing probe can be isolated.
+ */
+async function run(label, opts) {
+  const parser = new AnnexBParser();
+  let decoder = null, configured = false, waitingForKey = true;
+  let frames = 0, fed = 0, held = 0, parsed = 0, errs = [];
+  let seedDesc = '', codecs = [];
+  const hexOf = (u) => Array.from(u, (b) => b.toString(16).padStart(2, '0')).join('');
+  decoder = new VideoDecoder({
+    output: (f) => { frames++; f.close(); },
+    error: (e) => errs.push('cb:' + e.message),
+  });
+  const finish = () => ({ label, parsed, fed, held, frames, errs, codecs, state: decoder.state });
+  for (let i = 0; i < FRAMES.length; i++) {
+    for (const c of parser.push(unhex(FRAMES[i]))) {
+      parsed++;
+      if (!configured) {
+        const cfg = { codec: c.codec, description: c.description, optimizeForLatency: true };
+        const sup = await VideoDecoder.isConfigSupported(cfg);
+        if (!sup.supported) { errs.push(`configure refused: ${sup.reason}`); break; }
+        decoder.configure(cfg);
+        configured = true;
+        seedDesc = hexOf(c.description);
+        codecs.push(`${parsed}:${c.codec}`);
+        log(`${label}: configured codec=${c.codec} desc=${c.description.length} B supported=true`);
+      } else if (c.codec !== codecs[codecs.length - 1].split(':')[1]) {
+        codecs.push(`${parsed}:${c.codec}`);
+      }
+      if (decoder.state !== 'configured') { errs.push(`state=${decoder.state} at chunk ${parsed}`); break; }
+      if (waitingForKey) {
+        if (!c.keyFrame) continue;
+        waitingForKey = false;
+      }
+      // holdForeign: never feed a slice that is described by parameter sets it did
+      // not arrive with. The seed's sets are the first ones the parser sees, so
+      // every robot slice before the robot's next in-band SPS would otherwise be
+      // decoded under the seed's SPS — a different SPS entirely.
+      if (opts.holdForeign && !c.keyFrame && hexOf(c.description) === seedDesc) {
+        held++;
+        continue;
+      }
+      try {
+        decoder.decode(new EncodedVideoChunk({
+          type: c.keyFrame ? 'key' : 'delta',
+          timestamp: opts.stamp ? performance.now() * 1000 : parsed * 40000,
+          data: c.data,
+        }));
+        fed++;
+      } catch (e) { errs.push(`chunk ${parsed}: ` + e.message.slice(0, 220)); break; }
+    }
+    if (parsed >= opts.maxChunks) break;
+  }
+  await new Promise((r) => setTimeout(r, 1500));
+  return finish();
+}
+
+// top-level await is not legal in a classic script — the whole run is one async IIFE
+(async () => {
+const results = [];
+results.push(await run('portal-exact', { stamp: true, maxChunks: 400 }));
+results.push(await run('hold-foreign-sets', { stamp: true, maxChunks: 400, holdForeign: true }));
+log(JSON.stringify(results.map((r) => ({
+  label: r.label, parsed: r.parsed, fed: r.fed, held: r.held, frames: r.frames, state: r.state,
+  codecs: r.codecs, errs: r.errs,
+})), null, 1));
+log('first chunk: ' + CHUNKS.slice(0, 2).map((c) => `${c.codec} ${c.hex.length / 2}B key=${c.key}`).join(' | '));
+document.title = results[0].frames > 0 ? 'PORTAL PATH DECODES' : 'NO FRAMES';
+})();
+</script>

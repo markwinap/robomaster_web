@@ -163,12 +163,14 @@ test('a real 28 kB video window survives the link byte-for-byte and parses', asy
   // `video` events out over one WebSocket.
   const parser = new AnnexBParser();
   const nals: { type: number; keyFrame: boolean }[] = [];
+  let chunks = 0;
   const emitted: Buffer[] = [];
   link.on('video', (b: Buffer) => {
     emitted.push(b);
     for (const c of parser.push(new Uint8Array(b))) {
-      // AVCC: [4-byte length][NAL] repeated — the parser batches the SPS and PPS
-      // into the same chunk as the slice that follows them.
+      // AVCC: [4-byte length][NAL] repeated — the parser groups one picture's
+      // slices (and the parameter sets in front of them) into a single chunk.
+      chunks++;
       let o = 0;
       while (o + 5 <= c.data.length) {
         const len = ((c.data[o]! << 24) | (c.data[o + 1]! << 16) | (c.data[o + 2]! << 8) | c.data[o + 3]!) >>> 0;
@@ -195,9 +197,12 @@ test('a real 28 kB video window survives the link byte-for-byte and parses', asy
   assert.ok(types.has(NAL.SPS) && types.has(NAL.PPS) && types.has(NAL.SLICE),
     `NAL mix from the real encoder: ${[...types].join(',')}`);
   assert.ok(!types.has(NAL.AUD), 'the parser drops AUDs, as it is documented to');
-  // No IDR frame exists anywhere in this stream, so the parser has to call the
-  // SPS/PPS-prefixed slice a key frame — that is the only resync point.
-  assert.ok(nals.some((n) => n.keyFrame), 'SPS+PPS+slice counts as a key frame without an IDR');
+  // No IDR exists anywhere in this stream, so nothing the robot sends can open a
+  // decoder — which is why the gateway prefixes its own (gateway/src/seed.ts).
+  assert.equal(nals.filter((n) => n.keyFrame).length, 0, 'no key frames in the robot’s own bytes');
+  const slices = nals.filter((n) => n.type === NAL.SLICE).length;
+  assert.ok(slices > chunks,
+    `${slices} slice NALs grouped into ${chunks} access-unit chunks — WebCodecs wants one chunk per picture`);
 });
 
 test('sw_v2 reports the stream-counter gap that is the only sign of lost video bytes', async (t) => {

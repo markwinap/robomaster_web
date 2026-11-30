@@ -10,8 +10,10 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
+import { audBoundary, ParameterSetTracker } from '@rmw/core';
 import { RobotLink, type RobotLinkOptions } from './robot.ts';
 import { SwV2MediaLink, type SwV2Options } from './swv2.ts';
+import { SEED_ANNEXB, SEED_TAIL } from './seed.ts';
 
 export interface GatewayOptions extends RobotLinkOptions {
   wsPort: number;
@@ -91,6 +93,95 @@ export function startGateway(opts: GatewayOptions) {
     for (const ws of clients) if (ws.readyState === WebSocket.OPEN) ws.send(buf);
   };
 
+  /**
+   * The random-access point this robot's encoder does not produce.
+   *
+   * Its GOP is a 45-frame rolling intra refresh (dji_robomaster_re NOTES/14
+   * §1.4.2), so every chunk on the wire is a P-slice and no browser will begin
+   * with one: Chromium's WebCodecs validator throws on the chunk outright,
+   * Safari's decoder dies with "Decoder failure". The seed is one IDR from a real
+   * encoder, put in front of the stream so the browser has an entry point; the
+   * robot's own P-slices decode against it and its intra refresh replaces it
+   * 1.8 s later. seed.ts explains why it has to come from a real encoder.
+   *
+   * The seed is always followed by the stream's own SPS and PPS, and that pairing
+   * is load-bearing. The seed's parameter sets describe a different encoder's
+   * bitstream, so the robot's slices are undecodable while the seed's sets are
+   * still in force — the live capture gives 0 frames and "Decoding error" if they
+   * are fed that way, and every frame if they wait for the stream's own sets
+   * (test/seed.test.ts pins that measurement). The robot re-sends its sets only
+   * every 1.8 s; the gateway has seen them since the session began, so it hands
+   * them over with the seed and the switch happens on the next picture.
+   *
+   * Seeding is tracked per client, not globally, and that is not a detail. Two
+   * seeds reaching one browser with no AUD between them are not two access units:
+   * the parser is still holding the first one open, so the second seed's slices
+   * land in the same unit and the chunk the decoder is handed is a 4.9 kB
+   * two-headed IDR it rejects outright. That happened with a global flag, because
+   * a client that connects to a live stream is seeded on connect *and* again by
+   * the next broadcast, and a client whose decoder died re-asks while its peers
+   * are mid-GOP. So: one seed in flight per client, and a fresh one only when the
+   * stream itself restarts or the transport drops a packet.
+   */
+  const seeded = new Map<WebSocket, number>(); // socket → ms timestamp of its last seed
+  /** the stream's own parameter sets, from the bytes going out to every client */
+  const streamSets = new ParameterSetTracker();
+  /**
+   * Set whenever a seed goes out: the seed and the stream's parameter sets are
+   * being inserted in front of a picture that had already begun, and the bytes
+   * that follow are the tail of a picture no client can use. Annex-B gives the
+   * browser no way to know that — the tail reads as part of the PPS in front of
+   * it, and the PPS the parser then builds is a kilobyte of slice data, which is
+   * how a stream that looks correct starts dying. So everything up to the next AUD
+   * is dropped rather than forwarded. Cutting at an AUD is the one clean seam, and
+   * the robot writes one in front of every access unit, so a seed costs every client
+   * at most one picture — 40 ms, against a decoder that otherwise never recovers.
+   */
+  let cutToNextAud = false;
+  /** at most one seed per client per second, however many times it asks */
+  const SEED_MIN_MS = 1000;
+  const sendSeed = (ws: WebSocket, why: string, force = false): boolean => {
+    if (ws.readyState !== WebSocket.OPEN) return false;
+    const now = Date.now();
+    const at = seeded.get(ws);
+    if (at === undefined) {
+      // a client that has never been seeded is only seeded by the stream itself
+      // (or when it joins one that is already running), never by its own request
+      if (!force) return false;
+    } else if (now - at < SEED_MIN_MS) {
+      return false;
+    }
+    seeded.set(ws, now);
+    cutToNextAud = true;
+    const sets = streamSets.annexb;
+    ws.send(Buffer.concat([Buffer.from([0x00]), SEED_ANNEXB, SEED_TAIL, ...(sets ? [sets] : [])]));
+    if (why !== 'stream')
+      console.log(`[info] seed → client (${why})`);
+    return true;
+  };
+  /**
+   * A client is only ever seeded when it is about to receive video: an entry in
+   * `seeded` means "this socket is mid-stream and holds a usable IDR". Clearing
+   * the map is therefore the whole of "the stream restarted" — the next video
+   * chunk finds every client unseeded and puts a seed in front of it.
+   */
+  const reseedAll = () => seeded.clear();
+  const broadcastVideo = (data: Buffer) => {
+    // First the tracker, so a seed sent for this frame already carries the sets
+    // the frame's own slices are described by.
+    streamSets.push(data);
+    for (const ws of clients)
+      if (!seeded.has(ws)) sendSeed(ws, 'stream', true);
+    if (cutToNextAud) {
+      const cut = audBoundary(data);
+      if (cut < 0) return; // no picture boundary in this frame: drop the lot
+      cutToNextAud = false;
+      broadcastBinary(0x00, data.subarray(cut));
+      return;
+    }
+    broadcastBinary(0x00, data);
+  };
+
   link.on('telemetry', (t) => broadcastJson({ t: 'telemetry', ...t }));
   link.on('state', (s) => broadcastJson({ t: 'state', ...s }));
   link.on('log', (l) => {
@@ -101,16 +192,27 @@ export function startGateway(opts: GatewayOptions) {
   });
   link.on('action', (a) => broadcastJson({ t: 'action', ...a }));
   link.on('hit', (h) => broadcastJson({ t: 'hit', ...h }));
-  link.on('video', (b: Buffer) => broadcastBinary(0x00, b));
+  link.on('video', (b: Buffer) => broadcastVideo(b));
   link.on('audio', (b: Buffer) => broadcastBinary(0x01, b));
 
   if (media) {
     // Same tag as the TCP media path, so the browser keeps one video pipeline.
-    media.on('video', (b: Buffer) => broadcastBinary(0x00, b));
+    media.on('video', (b: Buffer) => broadcastVideo(b));
     // sent ahead of the bytes that follow the hole, so the browser can drop the
-    // NAL the hole landed in rather than hand a corrupt unit to the decoder
-    media.on('gap', (lost: number) => broadcastJson({ t: 'video_gap', lost }));
-    media.on('state', (s) => broadcastJson({ t: 'state', ...s }));
+    // NAL the hole landed in rather than hand a corrupt unit to the decoder. The
+    // hole breaks the reference chain, so the next chunk needs the seed again.
+    media.on('gap', (lost: number) => {
+      broadcastJson({ t: 'video_gap', lost });
+      reseedAll();
+    });
+    let mediaVideo = false;
+    media.on('state', (s: { video: boolean }) => {
+      // A fresh 10607 session is a fresh GOP, and the browser cannot open one on
+      // its own — the seed goes out in front of the first chunk.
+      if (s.video && !mediaVideo) reseedAll();
+      mediaVideo = s.video;
+      broadcastJson({ t: 'state', ...s });
+    });
     media.on('log', (l) => {
       broadcastJson({ t: 'log', ...l });
       console.log(`[${l.level}] ${l.msg}`);
@@ -128,8 +230,14 @@ export function startGateway(opts: GatewayOptions) {
     clients.add(ws);
     sendJson(ws, { t: 'hello', robot: { ip: opts.robotIp, connection: opts.connection } });
     sendJson(ws, { t: 'state', ...link.state });
+    // A browser that joins a stream already running would otherwise never see an
+    // entry point, so it is seeded straight away — and marked as holding one, so
+    // the next broadcast does not seed it a second time. Two seeds in a row with
+    // no AUD between them are one corrupt access unit, not two.
+    if (link.state.video || media?.state.video) sendSeed(ws, 'join', true);
     ws.on('close', () => {
       clients.delete(ws);
+      seeded.delete(ws);
       if (clients.size === 0) link.clientFailsafe();
     });
     ws.on('message', (raw: Buffer) => {
@@ -195,6 +303,13 @@ export function startGateway(opts: GatewayOptions) {
             else media.stop();
           } else if (m.on) link.startVideo(resToNum(m.res));
           else link.stopVideo();
+          break;
+        case 'video_seed':
+          // the portal's decoder restarted — a transport hole or a decoder error —
+          // and needs the entry point this stream does not carry. Only a client
+          // that is already mid-stream qualifies: seeding a socket that has never
+          // seen video would put a second seed in front of its first chunk.
+          sendSeed(ws, 'requested');
           break;
         case 'audio':
           if (m.on) link.startAudio(); else link.stopAudio();
