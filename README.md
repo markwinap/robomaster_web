@@ -280,6 +280,10 @@ packages/web       Vite + vanilla TS portal. WebCodecs pipeline, Web Audio,
   nothing through a 25 deg/s `3f/21` burst. Note the robot still reports
   `chassisMode {sdkCurType: 0}` afterwards, so that subject is not a usable
   confirmation either
+- **the HUD's `ω` is always 0.0 on this firmware** — it comes from
+  `velocity.vgz`, the dead field above. The drive readout beside it shows the
+  vector being *commanded*, which is the one to trust; `attitude.yaw` also drifts
+  ~1.25 °/s on a still robot, so neither number is a heading
 - **`velocity.vgz` is dead on fw 00.06.0521**: the subject is published at 10 Hz
   with every field present, but the yaw rate stays `0.0` while the robot turns —
   a 90 deg/s `3f/21` burst moved `attitude.yaw` 105° and peaked `esc.rpm` at 110

@@ -41,7 +41,11 @@ function renderHud(): void {
   const a = telemetry.attitude, v = telemetry.velocity, g = telemetry.gimbalPos, b = telemetry.battery;
   const lines: string[] = [];
   if (a) lines.push(`yaw ${a.yaw.toFixed(1)}°  pitch ${a.pitch.toFixed(1)}°  roll ${a.roll.toFixed(1)}°`);
-  if (v) lines.push(`vel ${v.vbx.toFixed(2)}, ${v.vby.toFixed(2)} m/s  ω ${v.vgz.toFixed(1)} °/s`);
+  // no ω here: `velocity.vgz` is a published-but-dead field on fw 00.06.0521 —
+  // it read 0.0 through a burst that turned the robot 105°. A HUD value that is
+  // always zero is worse than no value, and the commanded vector is already in
+  // the drive readout below.
+  if (v) lines.push(`vel ${v.vbx.toFixed(2)}, ${v.vby.toFixed(2)} m/s`);
   if (g) lines.push(`turret yaw ${g.yaw.toFixed(1)}°  pitch ${g.pitch.toFixed(1)}°`);
   if (b) lines.push(`battery ${b.percent}%  ${(b.temperature / 10).toFixed(1)}°C`);
   const t = telemetry.tof;
