@@ -5,6 +5,12 @@
  *  - drive commands are re-sent at 20 Hz while input is active
  *  - an explicit zero is sent the moment input goes idle
  *  - E-STOP / blur / gamepad unplug all send zero immediately
+ *
+ * The re-send is not a nicety. The FC latches 3f/21 and 04/0c: nothing on the
+ * robot ever times a speed out (NOTES/13 §5.1), so the last frame sent is the
+ * speed it drives at forever. Both the chassis and the turret therefore need a
+ * keepalive, and the gateway's own failsafe zeroes any command older than 500 ms
+ * — send-on-change alone means every command dies half a second after it is sent.
  */
 export type Sender = (cmd: Record<string, unknown>) => void;
 
@@ -18,6 +24,14 @@ export class InputController {
   private loop: number | null = null;
   private lastDrive: [number, number, number] = [0, 0, 0];
   private lastGimbal: [number, number, number] = [0, 0, 0];
+  /**
+   * Turret vector the pointer or keys last asked for, and when it was asked for.
+   * A drag that stops moving stops asking, and the want expires: the FC latches
+   * 04/0c, so a latched turret speed runs the gimbal into its endstop and the
+   * chassis keeps trying to follow it.
+   */
+  private gimbalWant: [number, number] = [0, 0];
+  private gimbalWantAt = 0;
   private padIndex: number | null = null;
   private firing = false;
   speedLimit = 1.5;
@@ -43,12 +57,12 @@ export class InputController {
       if (!dragging || !this.enabled) return;
       const yaw = -e.movementX * 2;
       const pitch = -e.movementY * 2;
-      this.setGimbal(clamp(yaw, -180, 180), clamp(pitch, -180, 180));
+      this.wantGimbal(clamp(yaw, -180, 180), clamp(pitch, -180, 180));
     });
     const endDrag = () => {
       if (!dragging) return;
       dragging = false;
-      this.setGimbal(0, 0);
+      this.wantGimbal(0, 0);
     };
     target.addEventListener('pointerup', endDrag);
     target.addEventListener('pointercancel', endDrag);
@@ -57,13 +71,18 @@ export class InputController {
   }
 
   private onKey(e: KeyboardEvent, down: boolean): void {
-    if ((e.target as HTMLElement)?.tagName?.match(/INPUT|SELECT|TEXTAREA/)) return;
+    // Only keydown is filtered by focus. Filtering keyup too leaves a key stuck in
+    // the set when focus moves into the resolution select (or any form control)
+    // while the key is held — and a stuck Q/E is a chassis that rotates forever,
+    // because the FC never times a speed command out.
+    if (down && (e.target as HTMLElement)?.tagName?.match(/INPUT|SELECT|TEXTAREA/)) return;
     if (down) {
       this.keys.add(e.code);
       if (e.code === 'Space' && !e.repeat && this.enabled) this.fire('gel');
       if (e.code === 'KeyR' && !e.repeat) this.send({ c: 'gimbal_recenter', speed: 120 });
     } else {
       this.keys.delete(e.code);
+      if (e.code.startsWith('Arrow')) this.gimbalWant = [0, 0]; // released turret key
     }
     if (e.code === 'Space') e.preventDefault();
   }
@@ -77,15 +96,16 @@ export class InputController {
 
   emergency(): void {
     this.send({ c: 'stop' });
+    this.keys.clear();
+    this.gimbalWant = [0, 0];
     this.lastDrive = [0, 0, 0];
     this.lastGimbal = [0, 0, 0];
   }
 
-  private setGimbal(yaw: number, pitch: number): void {
-    const v: [number, number, number] = [Math.round(yaw), 0, Math.round(pitch)];
-    if (v[0] === this.lastGimbal[0] && v[2] === this.lastGimbal[2]) return;
-    this.lastGimbal = v;
-    this.send({ c: 'gimbal_speed', yaw: v[0], roll: v[1], pitch: v[2] });
+  /** ask for a turret velocity; the tick loop keeps it alive, and an unrefreshed want expires */
+  private wantGimbal(yaw: number, pitch: number): void {
+    this.gimbalWant = [yaw, pitch];
+    this.gimbalWantAt = performance.now();
   }
 
   private tick(): void {
@@ -119,14 +139,28 @@ export class InputController {
     const vy = clamp(y * lim, -3.5, 3.5);
     const wz = clamp(z * 60 * boost, -600, 600);
 
+    // A nonzero vector is re-sent every tick as a keepalive; only the transition to
+    // zero is edge-triggered. Sending on change alone lets the gateway's 500 ms
+    // failsafe zero the command while the key is still held, so the robot lurches
+    // on every input change and stops half a second later — what looks like the
+    // chassis twitching to one side.
     const drive: [number, number, number] = [round2(vx), round2(vy), round2(wz)];
-    if (drive[0] !== this.lastDrive[0] || drive[1] !== this.lastDrive[1] || drive[2] !== this.lastDrive[2]) {
+    if (drive[0] !== this.lastDrive[0] || drive[1] !== this.lastDrive[1] || drive[2] !== this.lastDrive[2]
+      || drive[0] || drive[1] || drive[2]) {
       this.lastDrive = drive;
       this.send({ c: 'drive', x: drive[0], y: drive[1], z: drive[2] });
     }
 
-    if (turretYaw || turretPitch) this.setGimbal(turretYaw * this.gimbalSpeed, turretPitch * this.gimbalSpeed);
-    else if (this.lastGimbal[0] || this.lastGimbal[2]) this.setGimbal(0, 0);
+    // keys win over the pointer; a want nothing refreshed goes to zero, which is the
+    // only thing that stops a latched 04/0c when a drag stops moving
+    if (turretYaw || turretPitch) this.wantGimbal(turretYaw * this.gimbalSpeed, turretPitch * this.gimbalSpeed);
+    else if (performance.now() - this.gimbalWantAt > 120) this.gimbalWant = [0, 0];
+
+    const gimbal: [number, number, number] = [Math.round(this.gimbalWant[0]), 0, Math.round(this.gimbalWant[1])];
+    if (gimbal[0] !== this.lastGimbal[0] || gimbal[2] !== this.lastGimbal[2] || gimbal[0] || gimbal[2]) {
+      this.lastGimbal = gimbal;
+      this.send({ c: 'gimbal_speed', yaw: gimbal[0], roll: gimbal[1], pitch: gimbal[2] });
+    }
   }
 
   /** current drive vector for the HUD */

@@ -51,6 +51,13 @@ export class MockSwV2Robot {
   acks = 0;
   acceptedAcks = 0;
   manageRequests = 0;
+  /**
+   * Index of one packet to skip, to model a WiFi drop: the stream counter still
+   * advances, because the robot does not know the packet went missing and there
+   * is no retransmission. That is the only way a client can learn bytes are gone.
+   */
+  dropAt = -1;
+  dropped = 0;
   /** every ack we saw: the stream counter it credited, and our highest sent one */
   ackSlots: { got: number; sentTo: number }[] = [];
   /** the robot's own control-channel slots, which a naive client copies verbatim */
@@ -131,6 +138,13 @@ export class MockSwV2Robot {
     const prev = seqField(this.streamU & 0x1fff);
     this.streamU++;
     this.sentU = this.streamU;
+    if (this.delivered === this.dropAt) {
+      // the counter moves but the bytes do not — exactly what a lost packet looks
+      // like on a transport with no retransmission
+      this.dropped++;
+      this.delivered++;
+      return;
+    }
     const body = this.video.subarray(off, Math.min(off + chunk, this.video.length));
     this.send(buildStream(seqField(this.streamU & 0x1fff), prev, this.delivered & 0xffff, body, SWV2_LINK));
     this.delivered++;

@@ -91,6 +91,15 @@ export class SwV2MediaLink extends EventEmitter {
   private manageTries = 0;
   private lastRxAt = 0;
   private lastStats = { rxStream: 0, videoBytes: 0, at: 0 };
+  /**
+   * The stream's own 13-bit counter, one step per packet. It is the only loss
+   * signal this protocol offers — there is no retransmission — and a hole lands
+   * inside whichever NAL was being filled, which is what makes the browser's
+   * decoder fail. Tracking it says how lossy the WiFi path really is.
+   */
+  private lastStreamSeq = -1;
+  private gapCount = 0;
+  private lostPkts = 0;
   /** suppress video bytes until the first SPS so the browser never starts on a partial GOP */
   private paramsSeen = false;
   private stalled = false;
@@ -161,6 +170,9 @@ export class SwV2MediaLink extends EventEmitter {
     // the throughput sampler needs a real baseline; leaving `at` at 0 makes the
     // first rate line divide by the epoch
     this.lastStats = { rxStream: 0, videoBytes: 0, at: this.lastRxAt };
+    this.lastStreamSeq = -1;
+    this.gapCount = 0;
+    this.lostPkts = 0;
 
     const every = Math.round(1000 / this.ackHz);
     this.ackTimer = setInterval(() => this.sendAck(), every);
@@ -225,6 +237,7 @@ export class SwV2MediaLink extends EventEmitter {
 
     switch (p.type) {
       case SWV2_TYPE.R2P_STREAM:
+        this.onStreamGap(p.seq);
         this.onVideo(p);
         // Stop-and-wait guard: the robot halts at 99 unacked packets, so an ack
         // is due the moment the credit is gone, whatever the timer says.
@@ -235,6 +248,26 @@ export class SwV2MediaLink extends EventEmitter {
         this.onFrames(p);
         break;
     }
+  }
+
+  /**
+   * The stream counter advances exactly one per packet, so a jump is a dropped
+   * packet and the Annex-B byte stream has a hole in it. Tell the browser so it
+   * can drop the NAL the hole landed in instead of feeding a corrupt unit to the
+   * decoder — a decoder error costs 1.8 s here, because this stream has no IDR.
+   */
+  private onStreamGap(seq: number): void {
+    const prev = this.lastStreamSeq;
+    this.lastStreamSeq = seq;
+    if (prev < 0) return;
+    const ahead = (seq - prev) & 0x1fff; // 13-bit counter space
+    if (ahead <= 1) return;
+    this.gapCount++;
+    this.lostPkts += ahead - 1;
+    this.emit('gap', ahead - 1);
+    if (this.gapCount === 1 || this.gapCount % 20 === 0)
+      this.log('warn', `sw_v2 seq gap: ${ahead - 1} packet(s) lost (${this.gapCount} gaps, `
+        + `${this.lostPkts} packets total) — video bytes have a hole`);
   }
 
   private onVideo(p: SwV2Packet): void {
@@ -284,7 +317,8 @@ export class SwV2MediaLink extends EventEmitter {
       const pk = s.stats.rxStream - this.lastStats.rxStream;
       const by = s.stats.videoBytes - this.lastStats.videoBytes;
       this.log('info', `sw_v2 ${pk} stream packets in ${dt.toFixed(0)}s = `
-        + `${((by * 8) / dt / 1000).toFixed(0)} kbit/s, acks ${s.stats.acks}`);
+        + `${((by * 8) / dt / 1000).toFixed(0)} kbit/s, acks ${s.stats.acks}`
+        + (this.gapCount ? `, seq gaps ${this.gapCount} (${this.lostPkts} packets lost)` : ', no seq gaps'));
       this.lastStats = { rxStream: s.stats.rxStream, videoBytes: s.stats.videoBytes, at: now };
     }
   }

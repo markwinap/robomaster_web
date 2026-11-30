@@ -43,7 +43,8 @@ function renderHud(): void {
   if (b) lines.push(`battery ${b.percent}%  ${(b.temperature / 10).toFixed(1)}°C`);
   const t = telemetry.tof;
   if (t) lines.push(`tof ${t.sensors.map((s: any) => `${(s.distanceMm / 100).toFixed(2)}m`).join(' · ')}`);
-  lines.push(`${video.framesDecoded} frames`);
+  lines.push(`${video.framesDecoded} frames${video.gaps ? ` · ${video.gaps} gap(s)` : ''}`
+    + `${video.decodeErrors ? ` · ${video.decodeErrors} decoder error(s)` : ''}`);
   hud.textContent = lines.join('\n');
 
   if (b) $<HTMLSpanElement>('battery').textContent = `🔋 ${b.percent}%`;
@@ -106,6 +107,13 @@ conn.onJson = (m: ServerMsg) => {
     case 'log': log(m.level, m.msg); break;
     case 'action': log('info', `action ${m.opcode}`); break;
     case 'hit': log('info', `hit ${m.opcode}`); break;
+    case 'video_gap':
+      // the gateway already logged the detail; here just drop the poisoned NAL and
+      // surface a count, so artifacts have a reason instead of looking random
+      video.markGap();
+      if (video.gaps === 1 || video.gaps % 20 === 0)
+        log('warn', `10607 dropped ${video.gaps} packet(s) — expect brief artifacts`);
+      break;
     case 'result': if (!m.ok && m.msg) log('warn', m.msg); break;
   }
 };

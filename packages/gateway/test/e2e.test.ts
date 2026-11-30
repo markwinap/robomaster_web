@@ -223,3 +223,67 @@ test('serial transport: gadget addressing, no 3f/d4, msg_ids cleared, stream fra
     std.stop();
   }
 });
+
+test('the failsafe zeroes a speed the client stopped keeping alive', async () => {
+  // The other half of the twitching story. The FC latches 3f/21 and 04/0c and never
+  // times them out (NOTES/13 §5.1), so a client that sends one frame and then goes
+  // quiet leaves the robot turning forever. The client owes a keepalive; the gateway
+  // owes the cleanup when one stops — and must not touch a command that is alive.
+  const std = new MockRobot({ proxy: 30_030, cmd: 20_020, video: 40_921 });
+  await std.start();
+
+  const link = new RobotLink({
+    robotIp: '127.0.0.1',
+    clientPort: 10_343,
+    connection: 1,
+    noMedia: true,
+    subscriptions: { attitude: 10 },
+  });
+  const logs: string[] = [];
+  link.on('log', (e) => logs.push(e.msg));
+
+  try {
+    await link.connect();
+
+    const speeds: number[][] = [];
+    const turret: number[][] = [];
+    const tr = linkTransport(link);
+    const orig = tr.write.bind(tr);
+    tr.write = (bytes: Uint8Array, port?: number) => {
+      for (const f of duml.decodeAll(bytes)) {
+        const v = new DataView(f.payload.buffer, f.payload.byteOffset, f.payload.byteLength);
+        if (f.cmdSet === 0x3f && f.cmdId === 0x21)
+          speeds.push([v.getFloat32(0, true), v.getFloat32(4, true), v.getFloat32(8, true)]);
+        if (f.cmdSet === 0x04 && f.cmdId === 0x0c)
+          turret.push([v.getInt16(0, true), v.getInt16(2, true), v.getInt16(4, true)]);
+      }
+      orig(bytes, port);
+    };
+
+    link.drive(0, 0, 30);
+    link.gimbalSpeed(-45, 0, 0);
+    assert.deepEqual(speeds, [[0, 0, 30]], 'the command itself goes out at once');
+    assert.deepEqual(turret, [[-45, 0, 0]]);
+
+    await new Promise((r) => setTimeout(r, 1100));
+    assert.deepEqual(speeds.at(-1), [0, 0, 0], 'a stale 3f/21 gets zeroed');
+    assert.deepEqual(turret.at(-1), [0, 0, 0], 'a stale 04/0c gets zeroed too — it latches the same way');
+    assert.ok(logs.some((m) => m.includes('drive failsafe')), 'the log says which one');
+    assert.ok(logs.some((m) => m.includes('gimbal failsafe')));
+
+    // A client that keeps its command alive is never interfered with: this is the
+    // 20 Hz the portal sends, and the robot should see one steady speed.
+    speeds.length = 0;
+    turret.length = 0;
+    for (let i = 0; i < 8; i++) {
+      link.drive(0, 0, 30);
+      link.gimbalSpeed(-45, 0, 0);
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    assert.ok(speeds.length >= 8 && speeds.every((s) => s[2] === 30), 'a keepalive never trips it');
+    assert.ok(turret.every((g) => g[0] === -45));
+  } finally {
+    link.close();
+    std.stop();
+  }
+});

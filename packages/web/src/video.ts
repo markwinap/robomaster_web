@@ -20,6 +20,12 @@ export class VideoPipeline {
    */
   private waitingForKey = true;
   framesDecoded = 0;
+  /** transport holes the gateway told us about, i.e. dropped 10607 packets */
+  gaps = 0;
+  /** decoder instances that died — each one costs an intra-refresh cycle to recover */
+  decodeErrors = 0;
+  /** the chunk most recently handed to the decoder, for diagnosing its errors */
+  private lastFed: { bytes: number; key: boolean; queue: number } | null = null;
   private lastKeyRequested = 0;
 
   constructor(
@@ -38,6 +44,17 @@ export class VideoPipeline {
     this.decoder = null;
   }
 
+  /**
+   * The gateway says the transport dropped packets, so the Annex-B bytes it just
+   * sent have a hole in them. Drop the unit the hole landed in: a corrupt NAL is
+   * fatal to the decoder instance, and recovering from that costs a whole
+   * intra-refresh cycle on a stream with no IDR frames.
+   */
+  markGap(): void {
+    this.parser.resync();
+    this.gaps++;
+  }
+
   push(chunk: Uint8Array): void {
     if (!this.supported) return;
     const nalChunks = this.parser.push(chunk);
@@ -50,8 +67,18 @@ export class VideoPipeline {
       this.decoder = new VideoDecoder({
         output: (frame) => this.render(frame),
         error: (e) => {
-          this.onError(`decoder: ${e.message}`);
+          this.decodeErrors++;
+          // Chrome's own message is the useless "Decoder failure", so pin down the
+          // input that produced it: a gap count says transport, a queue size says
+          // backpressure, and a key flag says whether resyncing even helped.
+          const fed = this.lastFed
+            ? `last chunk ${this.lastFed.bytes} B ${this.lastFed.key ? 'key' : 'delta'}, `
+              + `queue ${this.lastFed.queue}`
+            : 'nothing fed yet';
+          this.onError(`decoder: ${e.message} (${fed}; ${this.gaps} gap(s), `
+            + `${this.decodeErrors} error(s)) — waiting for the next SPS`);
           this.configured = false; // re-configure on next keyframe
+          this.waitingForKey = true;
         },
       });
       this.decoder.configure({ codec, description, optimizeForLatency: true });
@@ -65,8 +92,15 @@ export class VideoPipeline {
         if (!c.keyFrame) continue;
         this.waitingForKey = false;
       }
-      // drop deltas when the decoder falls behind, but never a key chunk
-      if (this.decoder.decodeQueueSize > 24 && !c.keyFrame) continue;
+      // Backpressure: dropping a delta out of the middle of a GOP breaks the
+      // reference chain, and the next delta then refers to a frame the decoder
+      // never saw — which is what makes a decoder die. So drop, and then drop
+      // everything until the next SPS-prefixed chunk and resync there.
+      if (this.decoder.decodeQueueSize > 24 && !c.keyFrame) {
+        this.waitingForKey = true;
+        continue;
+      }
+      this.lastFed = { bytes: c.data.length, key: c.keyFrame, queue: this.decoder.decodeQueueSize };
       this.decoder.decode(new EncodedVideoChunk({
         type: c.keyFrame ? 'key' : 'delta',
         timestamp: performance.now() * 1000,

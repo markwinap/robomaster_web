@@ -96,6 +96,8 @@ export class RobotLink extends EventEmitter {
   private failsafeTimer: NodeJS.Timeout | null = null;
   private lastDriveAt = 0;
   private driveActive = false;
+  private lastGimbalAt = 0;
+  private gimbalActive = false;
   private videoSock: net.Socket | null = null;
   private audioSock: net.Socket | null = null;
   private wantVideo = false;
@@ -351,6 +353,8 @@ export class RobotLink extends EventEmitter {
 
   gimbalSpeed(yaw: number, roll: number, pitch: number): void {
     this.fire(duml.gimbalSpeed(yaw, roll, pitch));
+    this.lastGimbalAt = Date.now();
+    this.gimbalActive = !!(yaw || roll || pitch);
   }
 
   async gimbalGoto(opts: Parameters<typeof duml.gimbalGoto>[1]): Promise<void> {
@@ -498,9 +502,17 @@ export class RobotLink extends EventEmitter {
 
   private startFailsafe(): void {
     this.failsafeTimer = setInterval(() => {
+      // 3f/21 and 04/0c are both latched by the FC, which never times them out
+      // (NOTES/13 §5.1), so a client that stops talking leaves the robot moving.
+      // A client that sends its keepalive at 20 Hz never trips this; if it does
+      // fire, the robot was left driving on a command nobody was maintaining.
       if (this.driveActive && Date.now() - this.lastDriveAt > 500) {
         this.drive(0, 0, 0);
-        this.log('warn', 'drive failsafe: zeroed velocity (stale command)');
+        this.log('warn', 'drive failsafe: zeroed a stale 3f/21 — client keepalive stopped');
+      }
+      if (this.gimbalActive && Date.now() - this.lastGimbalAt > 500) {
+        this.gimbalSpeed(0, 0, 0);
+        this.log('warn', 'gimbal failsafe: zeroed a stale 04/0c — client keepalive stopped');
       }
     }, 250);
   }

@@ -107,6 +107,9 @@ export function startGateway(opts: GatewayOptions) {
   if (media) {
     // Same tag as the TCP media path, so the browser keeps one video pipeline.
     media.on('video', (b: Buffer) => broadcastBinary(0x00, b));
+    // sent ahead of the bytes that follow the hole, so the browser can drop the
+    // NAL the hole landed in rather than hand a corrupt unit to the decoder
+    media.on('gap', (lost: number) => broadcastJson({ t: 'video_gap', lost }));
     media.on('state', (s) => broadcastJson({ t: 'state', ...s }));
     media.on('log', (l) => {
       broadcastJson({ t: 'log', ...l });

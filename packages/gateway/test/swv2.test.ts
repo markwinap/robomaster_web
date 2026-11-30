@@ -199,3 +199,26 @@ test('a real 28 kB video window survives the link byte-for-byte and parses', asy
   // SPS/PPS-prefixed slice a key frame — that is the only resync point.
   assert.ok(nals.some((n) => n.keyFrame), 'SPS+PPS+slice counts as a key frame without an IDR');
 });
+
+test('sw_v2 reports the stream-counter gap that is the only sign of lost video bytes', async (t) => {
+  // Nothing in the Annex-B bytes reveals a dropped packet — the hole is inside a
+  // NAL that was split across packets. The stream's own 13-bit counter is the one
+  // loss signal this transport offers, and the browser needs the warning so it can
+  // drop the poisoned unit instead of feeding it to the decoder.
+  const robot = new MockSwV2Robot();
+  robot.dropAt = 5; // the counter advances, the bytes do not
+  const port = await robot.listen();
+  const link = new SwV2MediaLink({ robotIp: '127.0.0.1', port, ackHz: 10 });
+  t.after(() => {
+    link.stop();
+    robot.close();
+  });
+
+  const gaps: number[] = [];
+  link.on('gap', (lost: number) => gaps.push(lost));
+  await link.start();
+  await wait(700);
+
+  assert.equal(robot.dropped, 1, 'the mock lost exactly one packet');
+  assert.deepEqual(gaps, [1], 'the link inferred that one hole from the counter jump alone');
+});

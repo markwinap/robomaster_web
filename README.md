@@ -190,14 +190,25 @@ telemetry HUD (attitude, velocity, gimbal angles, battery, TOF distances, ESC).
 ## Safety model
 
 The wire protocol has **no watchdog** — a dead client leaves the robot driving.
-Three layers compensate:
+`3f/21` (chassis) and `04/0c` (turret) are both latched: the FC keeps running at
+whatever speed it was last told, forever (`NOTES/13` §5.1). Three layers
+compensate:
 
-1. the browser re-sends velocity at 20 Hz and sends an explicit zero the
-   instant input goes idle, on blur, on E-STOP, on gamepad unplug;
-2. the gateway zeroes velocity if the last drive command is >500 ms stale
-   while non-zero, and zeroes everything when the last browser disconnects;
+1. the browser re-sends **both** velocities at 20 Hz while input is active and
+   sends an explicit zero the instant input goes idle, on blur, on E-STOP, on
+   gamepad unplug. A turret want also expires after 120 ms, so a pointer that
+   stops moving stops the turret rather than driving it into its endstop;
+2. the gateway zeroes velocity and turret speed if the last command of either is
+   >500 ms stale while non-zero, and zeroes everything when the last browser
+   disconnects;
 3. the robot session dies on 3 s of heartbeat silence — the gateway's 1 Hz
    heartbeat keeps it alive, and its absence is itself a failsafe.
+
+Send-on-change is not enough for either channel, and getting that wrong is
+visible: the command dies 500 ms after it is sent, so the robot lurches on every
+input change and stops again — a chassis that looks like it is twitching to one
+side. The portal's drive readout shows the vector being sent, which is how you
+tell a stuck key from a stuck robot.
 
 ## Layout
 
@@ -243,6 +254,12 @@ packages/web       Vite + vanilla TS portal. WebCodecs pipeline, Web Audio,
   gateway switches framing automatically with `--bridge`
 - **drive is silently ignored until the chassis is in SDK work mode** — the
   gateway sends `3f/19 = 1` (receiver 306) at connect
+- **`3f/21` and `04/0c` are latched and never timed out by the robot**: it drives
+  at the last speed it was told, forever (`NOTES/13` §5.1 — DJI's `timeout=` on
+  `drive_speed` is a *client-side* timer). So a client must keep the command
+  alive. A send-on-change client either leaves the robot turning, or trips the
+  gateway's 500 ms failsafe and then re-latches on the next input change — which
+  looks like a chassis twitching to one side
 - TOF distance is the only **big-endian** field in the protocol
 - video: `3f/d2` arms exactly one TCP accept on 40921 — command first, then
   connect, and re-arm after every disconnect
@@ -288,6 +305,13 @@ And for the 10607 `sw_v2_proto` media carrier:
 - **the robot is silent, not absent**: it answers no ICMP, so `ping` shows 100 %
   loss even while 10607 is serving video. Its SN broadcast on UDP 40927 is the
   only unprompted advertisement, and it is what STA discovery keys on
+- **the stream counter is the only loss signal**: no retransmission, no CRC over
+  the body, and because NALs straddle packets a dropped packet leaves a hole
+  *inside* a unit — nothing in the bytes gives it away. The gateway compares the
+  13-bit stream counter (one step per packet), logs gaps, and tells the browser,
+  which drops the poisoned unit rather than feeding it to the decoder. Measured
+  over a live 2.0 Mbit/s session: no gaps, so a `decoder:` warning in the portal
+  is backpressure or a bad description, not the WiFi
 
 ## Status
 

@@ -9,6 +9,7 @@ export type ServerMsg =
   | TelemetryMsg | StateMsg | LogMsg
   | { t: 'hello'; robot: { ip: string; connection: number } }
   | { t: 'result'; ok: boolean; msg?: string }
+  | { t: 'video_gap'; lost: number }
   | { t: 'action' | 'hit'; opcode: string; payload: number[] };
 
 export class GatewayConn {

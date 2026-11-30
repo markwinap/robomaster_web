@@ -99,6 +99,18 @@ export class AnnexBParser {
     return out;
   }
 
+  /**
+   * Drop the NAL being filled, because the transport says bytes are missing from
+   * it. The robot's stream has no retransmission, so a lost packet leaves a hole
+   * inside whichever unit was in progress: feeding that to a decoder is a fatal
+   * error, and on a stream with no IDR frames an error costs a whole intra-refresh
+   * cycle. Parameter sets already seen stay, so the next unit is still framed and
+   * still keyed correctly.
+   */
+  resync(): void {
+    this.buf = new Uint8Array(0);
+  }
+
   private trimNoStartCode(out: NalChunk[]): NalChunk[] {
     if (this.buf.length > 4096) this.buf = this.buf.slice(-4); // garbage pre-roll
     return out;

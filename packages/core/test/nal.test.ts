@@ -76,6 +76,49 @@ test('slices after the first key chunk are deltas, as they should be', () => {
   assert.equal(out[0]!.keyFrame, false);
 });
 
+/** the AVCC payloads inside one emitted chunk, in order */
+const units = (c: { data: Uint8Array }): Buffer[] => {
+  const out: Buffer[] = [];
+  const view = new DataView(c.data.buffer, c.data.byteOffset, c.data.byteLength);
+  let o = 0;
+  while (o + 5 <= c.data.length) {
+    const len = view.getUint32(o);
+    out.push(Buffer.from(c.data.slice(o + 4, o + 4 + len)));
+    o += 4 + len;
+  }
+  return out;
+};
+
+test('resync drops the orphan bytes a dropped packet leaves behind', () => {
+  // 10607 has no retransmission, so a lost packet is invisible in the bytes: the
+  // hole sits inside a NAL that was split across packets, and the next packet
+  // begins mid-unit with no start code. Without a resync those orphan bytes get
+  // glued onto the following NAL and the decoder dies — which on this stream
+  // costs a whole 1.8 s intra-refresh cycle to recover from.
+  const p = new AnnexBParser();
+  p.push(nal(SPS, PPS, SLICE_A)); // parameter sets are consumed by this slice
+  p.push(new Uint8Array(Buffer.concat([sc, SLICE_B.subarray(0, 12)]))); // its tail is lost
+  p.resync();
+
+  const out = p.push(new Uint8Array(Buffer.concat([SLICE_A.subarray(12), sc, SLICE_B, sc])));
+  assert.equal(out.length, 1, 'framing resumes at the next start code');
+  assert.equal(out[0]!.keyFrame, false, 'a mid-GOP resync does not pretend to be a key chunk');
+  assert.deepEqual(units(out[0]!), [SLICE_B], 'byte exact — no orphan bytes glued on the front');
+});
+
+test('resync keeps parameter sets that arrived before the hole', () => {
+  // Worth pinning: the parameter sets are not poisoned by a hole that lands after
+  // them, so the next slice still rides with them and the decoder resyncs on the
+  // spot instead of waiting 1.8 s for the next intra refresh.
+  const p = new AnnexBParser();
+  p.push(nal(SPS, PPS));
+  p.push(new Uint8Array(Buffer.concat([sc, SLICE_A.subarray(0, 8)]))); // hole lands here
+  p.resync();
+  const out = p.push(nal(SLICE_B));
+  assert.equal(out[0]!.keyFrame, true, 'still a key chunk — the surviving SPS/PPS describe it');
+  assert.deepEqual(units(out[0]!), [SPS, PPS, SLICE_B]);
+});
+
 test('AUD and SEI are dropped, and the next SPS re-keys the stream', () => {
   const p = new AnnexBParser();
   assert.equal(p.push(nal(AUD, SPS, PPS, SLICE_A)).length, 1);
