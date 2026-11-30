@@ -481,7 +481,14 @@ export class RobotLink extends EventEmitter {
             }, 500);
           }
         });
-        sock.on('error', (e) => this.log('warn', `${kind}: ${(e as Error).message}`));
+        sock.on('error', (e: NodeJS.ErrnoException) => {
+          this.log('warn', `${kind}: ${e.message}`);
+          // Recent firmware binds no media port at all. Say so, and name the door
+          // that does work, rather than retrying a port that will never open.
+          if (kind === 'video' && (e.code === 'ECONNREFUSED' || e.code === 'ENETUNREACH'))
+            this.log('warn', 'this firmware has no TCP 40921 media service — start the gateway with '
+              + '--swv2 to take the camera from UDP 10607 instead (NOTES/14 §1.4)');
+        });
         resolve();
       }, 120);
     });

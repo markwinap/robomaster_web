@@ -11,10 +11,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
 import { RobotLink, type RobotLinkOptions } from './robot.ts';
+import { SwV2MediaLink, type SwV2Options } from './swv2.ts';
 
 export interface GatewayOptions extends RobotLinkOptions {
   wsPort: number;
   webDist?: string; // directory of built static assets, served at /
+  /**
+   * The UDP 10607 `sw_v2_proto` carrier: camera + telemetry on firmware that
+   * binds no SDK port. It is a media carrier only — actuation stays on the
+   * RobotLink transport — so both run at once. When enabled, RobotLink's TCP
+   * 40921 media path must stay off (`noMedia`) or tag 0x00 gets two sources.
+   */
+  swV2?: Omit<SwV2Options, 'robotIp'> & { enable: boolean };
+  /** relay raw sw_v2 DUML v2 frames to clients for debugging */
+  swV2Frames?: boolean;
 }
 
 const MIME: Record<string, string> = {
@@ -25,6 +35,9 @@ const MIME: Record<string, string> = {
 
 export function startGateway(opts: GatewayOptions) {
   const link = new RobotLink(opts);
+  // The 10607 carrier, when asked for. Two links, one wire protocol: RobotLink
+  // owns actuation + DUML telemetry, SwV2MediaLink owns video (+ 40/48 pushes).
+  const media = opts.swV2?.enable ? new SwV2MediaLink({ ...opts.swV2, robotIp: opts.robotIp }) : null;
 
   // ---------------------------------------------------------- static -------
   const server = http.createServer((req, res) => {
@@ -81,6 +94,23 @@ export function startGateway(opts: GatewayOptions) {
   link.on('hit', (h) => broadcastJson({ t: 'hit', ...h }));
   link.on('video', (b: Buffer) => broadcastBinary(0x00, b));
   link.on('audio', (b: Buffer) => broadcastBinary(0x01, b));
+
+  if (media) {
+    // Same tag as the TCP media path, so the browser keeps one video pipeline.
+    media.on('video', (b: Buffer) => broadcastBinary(0x00, b));
+    media.on('state', (s) => broadcastJson({ t: 'state', ...s }));
+    media.on('log', (l) => {
+      broadcastJson({ t: 'log', ...l });
+      console.log(`[${l.level}] ${l.msg}`);
+    });
+    if (opts.swV2Frames) {
+      media.on('duml', (d: { set: number; id: number; sender: number; receiver: number; frame: { payload: Uint8Array } }) =>
+        broadcastJson({
+          t: 'duml', set: d.set, id: d.id, sender: d.sender, receiver: d.receiver,
+          hex: Buffer.from(d.frame.payload).toString('hex'),
+        }));
+    }
+  }
 
   wss.on('connection', (ws) => {
     clients.add(ws);
@@ -147,7 +177,12 @@ export function startGateway(opts: GatewayOptions) {
           void link.servo(num('id'), num('angle')).then(() => result(ws, true), (e) => result(ws, false, (e as Error).message));
           break;
         case 'video':
-          if (m.on) link.startVideo(resToNum(m.res)); else link.stopVideo();
+          // One toggle, whichever carrier this firmware gives us.
+          if (media) {
+            if (m.on) void media.start().catch((e) => result(ws, false, (e as Error).message));
+            else media.stop();
+          } else if (m.on) link.startVideo(resToNum(m.res));
+          else link.stopVideo();
           break;
         case 'audio':
           if (m.on) link.startAudio(); else link.stopAudio();
@@ -179,8 +214,26 @@ export function startGateway(opts: GatewayOptions) {
   };
   dial();
 
+  // The 10607 session opens on its own schedule: it is independent of the SDK
+  // session, and on current firmware it is the only thing that carries video.
+  let mediaAttempt = 0;
+  const openMedia = () => {
+    if (!media || media.closed) return;
+    media.start().catch((e) => {
+      const delay = Math.min(15_000, 1000 * 2 ** Math.min(mediaAttempt++, 4));
+      console.log(`sw_v2 open failed: ${(e as Error).message} — retry in ${delay}ms`);
+      setTimeout(openMedia, delay);
+    });
+  };
+  openMedia();
+
   return {
-    close: () => { link.close(); server.close(); },
+    close: () => {
+      media?.stop();
+      link.close();
+      server.close();
+    },
     link,
+    media,
   };
 }

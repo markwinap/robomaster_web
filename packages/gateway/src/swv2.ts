@@ -1,0 +1,348 @@
+/**
+ * SwV2MediaLink — the camera and telemetry carrier on current S1 firmware
+ * (dji_robomaster_re NOTES/14_raw_protocol_spec.md §1.3–§1.4).
+ *
+ * Why this exists: the last public firmware binds **no network SDK port at all**
+ * — no UDP 20020/30030, no TCP 40921/40922 — so RobotLink's media path
+ * (`armStream`) has nothing to dial. UDP 10607 is open, needs no key, and a bare
+ * manage request is served 1280x720 25 fps plaintext Annex-B H.264 plus `40/48`
+ * telemetry, with nothing installed on the robot and no DJI app connected. Four
+ * 20 s runs against hardware confirmed it (§1.4.1).
+ *
+ * It is a **media/telemetry carrier, not a control door**: a `0x3f` RM command
+ * sent here is accepted by the transport and never relayed to the mobile path.
+ * Actuation still runs over the SDK proxy, the bus bridge, or the USB cable, so
+ * this link sits *beside* RobotLink rather than replacing it.
+ *
+ * The two receiver mechanics that decide whether you get video at all:
+ *
+ *  1. **Ack the window.** The robot sends 99 type-2 packets and stops. Our type-4
+ *     ack's channel slot 0 must carry the seq_field of the last type-2 packet we
+ *     received — not a copy of the robot's slot 0. So `onMessage` acks on the
+ *     timer *and* immediately when the credit runs out; a timer-only client
+ *     stalls after one window. The ack *rate* is also the throttle: 1 ack/s gave
+ *     1.0 Mbit/s, 10 ack/s gave 2.0 Mbit/s, both at the same 25 fps — the encoder
+ *     spends the extra bandwidth on bits per frame, not on fewer dropped frames.
+ *  2. **Never wait for an IDR.** Main@L4.1, 45-frame rolling intra refresh, no
+ *     IDR frames at all. We emit as soon as an SPS is seen; the browser's
+ *     AnnexBParser calls the SPS/PPS-prefixed slice a key frame, which happens
+ *     every 1.8 s — that is the resync cost of joining mid-stream.
+ *
+ * Wire shape out is identical to the TCP media path: raw Annex-B on the `video`
+ * event, so server.ts keeps one binary tag (0x00) and the browser keeps one
+ * parser.
+ */
+import dgram from 'node:dgram';
+import { EventEmitter } from 'node:events';
+import {
+  SWV2_LINK,
+  SWV2_LINK_ALT,
+  SWV2_PORT,
+  SWV2_TYPE,
+  SWV2_WINDOW,
+  SwV2Session,
+  buildManage,
+  decodeV2All,
+  parsePacket,
+  seqField,
+  type SwV2Packet,
+} from '@rmw/core';
+
+export interface SwV2Options {
+  robotIp: string;
+  /** 10607 — the only port this transport exists on */
+  port?: number;
+  /**
+   * Ack/keepalive rate in Hz. It is the bandwidth throttle: ~1.0 Mbit/s at 1,
+   * ~2.0 Mbit/s at 10 (measured). Must stay > ~2 Hz for a 25 fps 720p stream to
+   * keep a 99-packet window moving; default 10.
+   */
+  ackHz?: number;
+  /**
+   * Open the app's second link (0x71ec) and arm media there with `40/00` +
+   * `40/3f` to the media host 0x28, which returns the `c0/00` camera capability
+   * report (model string, e.g. `W0607_1860AC01`). Purely informational: a bare
+   * manage on the control link already streams (§1.4).
+   */
+  armMedia?: boolean;
+  /** piggyback the app's `00/01` device-version poll on every Nth ack */
+  pollFrames?: number;
+}
+
+export interface SwV2State {
+  /** matches RobotLink.state.video so the portal's video toggle drives either */
+  video: boolean;
+  open: boolean;
+  cameraModel: string | null;
+}
+
+/** The app's own `00/01` payload, byte-for-byte from the capture (§1.3). */
+const APP_POLL = Uint8Array.from('040000042000010840000210'.match(/../g)!.map((h) => parseInt(h, 16)));
+
+export class SwV2MediaLink extends EventEmitter {
+  private readonly port: number;
+  private readonly ackHz: number;
+  private readonly pollFrames: number;
+  private sock: dgram.Socket | null = null;
+  private session: SwV2Session | null = null;
+  private ackTimer: NodeJS.Timeout | null = null;
+  private manageTimer: NodeJS.Timeout | null = null;
+  private stallTimer: NodeJS.Timeout | null = null;
+  private manageTries = 0;
+  private lastRxAt = 0;
+  private lastStats = { rxStream: 0, videoBytes: 0, at: 0 };
+  /** suppress video bytes until the first SPS so the browser never starts on a partial GOP */
+  private paramsSeen = false;
+  private stalled = false;
+  private polls = 0;
+  closed = false;
+
+  readonly opts: SwV2Options;
+  readonly state: SwV2State = { video: false, open: false, cameraModel: null };
+
+  constructor(opts: SwV2Options) {
+    super();
+    this.opts = opts;
+    this.port = opts.port ?? SWV2_PORT;
+    this.ackHz = Math.max(2, Math.min(20, opts.ackHz ?? 10));
+    this.pollFrames = opts.pollFrames ?? 10;
+  }
+
+  private log(level: string, msg: string) {
+    this.emit('log', { level, msg, ts: Date.now() });
+  }
+
+  /**
+   * Open the session. Resolves once the robot has answered the manage request;
+   * rejects if it never does, which on this firmware means 10607 is filtered or
+   * the robot is not on this network — not an auth failure, there is no auth.
+   */
+  async start(): Promise<void> {
+    if (this.sock) return;
+    this.closed = false;
+    this.session = new SwV2Session({ linkId: SWV2_LINK });
+    const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    this.sock = sock;
+    sock.on('message', (b, rinfo) => this.onMessage(b, rinfo));
+    sock.on('error', (e) => this.log('warn', `sw_v2 udp: ${(e as Error).message}`));
+
+    await new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('udp bind timeout')), 2000);
+      sock.bind(0, () => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
+    this.log('info', `sw_v2 link to ${this.opts.robotIp}:${this.port} from :${sock.address().port} `
+      + `(ack ${this.ackHz} Hz = the bandwidth throttle)`);
+
+    this.sendManage();
+    // The manage request is the only packet that allocates peer state, so
+    // nothing else is worth sending until it is answered.
+    await new Promise<void>((resolve, reject) => {
+      let check: NodeJS.Timeout;
+      const t = setTimeout(() => {
+        clearInterval(check);
+        reject(new Error(`no manage ack from ${this.opts.robotIp}:${this.port}`));
+      }, 6000);
+      check = setInterval(() => {
+        if (this.session?.open) {
+          clearTimeout(t);
+          clearInterval(check);
+          resolve();
+        }
+      }, 100);
+    });
+
+    this.state.open = true;
+    this.state.video = true;
+    this.emit('state', { ...this.state });
+    this.lastRxAt = Date.now();
+    // the throughput sampler needs a real baseline; leaving `at` at 0 makes the
+    // first rate line divide by the epoch
+    this.lastStats = { rxStream: 0, videoBytes: 0, at: this.lastRxAt };
+
+    const every = Math.round(1000 / this.ackHz);
+    this.ackTimer = setInterval(() => this.sendAck(), every);
+    this.stallTimer = setInterval(() => this.checkStall(), 2000);
+    if (this.opts.armMedia) this.armMedia();
+  }
+
+  private sendManage(): void {
+    const s = this.session;
+    if (!s || this.closed || s.open) return;
+    this.manageTries++;
+    this.send(s.managePacket());
+    if (this.manageTries < 5) this.manageTimer = setTimeout(() => this.sendManage(), 1200);
+  }
+
+  /**
+   * Arm the media host the way the app does: `40/00` payload 01 and `40/3f`
+   * payload fe00 to receiver 0x28 on type-5, on the media link's own counters.
+   * The `c0/00` reply is the camera capability report. Not required for video.
+   */
+  private armMedia(): void {
+    const s = this.session;
+    if (!s) return;
+    const manage = buildManage(SWV2_LINK_ALT, seqField(0x1234));
+    this.send(manage);
+    for (const [cmdId, payload] of [[0x00, new Uint8Array([1])], [0x3f, Uint8Array.from([0xfe, 0x00])]] as const) {
+      this.send(s.request(0x40, cmdId, payload, { receiver: 0x28, reliable: true, linkId: SWV2_LINK_ALT }));
+    }
+  }
+
+  private send(bytes: Uint8Array): void {
+    this.sock?.send(bytes, this.port, this.opts.robotIp, (e) => {
+      if (e) this.log('warn', `sw_v2 send: ${e.message}`);
+    });
+  }
+
+  private sendAck(): void {
+    const s = this.session;
+    if (!s?.open) return;
+    this.polls++;
+    if (this.polls % this.pollFrames === 0) {
+      // the app's 1 Hz `00/01` device-version poll, riding the same type-4
+      this.send(s.request(0x00, 0x01, APP_POLL, { receiver: 0x09 }));
+      return;
+    }
+    this.send(s.ackPacket());
+  }
+
+  private onMessage(b: Buffer, rinfo: dgram.RemoteInfo): void {
+    const s = this.session;
+    if (!s) return;
+    const p = parsePacket(new Uint8Array(b));
+    if (!p) return;
+    if (rinfo.port !== this.port) return; // our own unicast loopback, if any
+    this.lastRxAt = Date.now();
+    s.onRx(p);
+
+    if (SwV2Session.isManageAck(p)) {
+      this.log('info', `manage ack, link 0x${p.linkId.toString(16)} — window ${SWV2_WINDOW} packets`);
+      return;
+    }
+
+    switch (p.type) {
+      case SWV2_TYPE.R2P_STREAM:
+        this.onVideo(p);
+        // Stop-and-wait guard: the robot halts at 99 unacked packets, so an ack
+        // is due the moment the credit is gone, whatever the timer says.
+        if (s.stats.sinceAck >= SWV2_WINDOW) this.send(s.ackPacket());
+        break;
+      case SWV2_TYPE.R2P_CONTROL:
+      case SWV2_TYPE.R2P_RELIABLE:
+        this.onFrames(p);
+        break;
+    }
+  }
+
+  private onVideo(p: SwV2Packet): void {
+    if (!p.video?.length) return;
+    let bytes = p.video;
+    if (!this.paramsSeen) {
+      const at = findParamStart(bytes);
+      if (at < 0) return; // no parameter set yet — a mid-GOP head is undecodable
+      bytes = bytes.subarray(at);
+      this.paramsSeen = true;
+      this.log('info', `video: SPS seen, emitting Annex-B (${SWV2_WINDOW}-packet window)`);
+    }
+    this.emit('video', Buffer.from(bytes));
+  }
+
+  private onFrames(p: SwV2Packet): void {
+    if (!p.frames?.length) return;
+    for (const f of decodeV2All(p.frames)) {
+      if (f.cmdSet === 0xc0 && f.cmdId === 0x00) {
+        const model = asciiRun(f.payload, 4);
+        if (model) {
+          this.state.cameraModel = model;
+          this.emit('state', { ...this.state });
+          this.log('info', `camera capability: ${model}`);
+        }
+      }
+      this.emit('duml', { dir: 'rx', set: f.cmdSet, id: f.cmdId, sender: f.sender, receiver: f.receiver, frame: f });
+    }
+  }
+
+  private checkStall(): void {
+    const s = this.session;
+    if (!s?.open || this.closed) return;
+    const gap = Date.now() - this.lastRxAt;
+    if (gap > 3000 && s.stats.rxStream > 0 && !this.stalled) {
+      // The single most common failure on this transport: the window ran out
+      // because our acks stopped carrying the stream counter in slot 0.
+      this.stalled = true;
+      this.log('warn', `sw_v2 silent for ${(gap / 1000).toFixed(1)}s after ${s.stats.rxStream} stream `
+        + 'packets — window exhausted; check the ack channel slot 0');
+    } else if (gap < 1000) {
+      this.stalled = false;
+    }
+    const now = Date.now();
+    const dt = (now - this.lastStats.at) / 1000;
+    if (dt >= 10) {
+      const pk = s.stats.rxStream - this.lastStats.rxStream;
+      const by = s.stats.videoBytes - this.lastStats.videoBytes;
+      this.log('info', `sw_v2 ${pk} stream packets in ${dt.toFixed(0)}s = `
+        + `${((by * 8) / dt / 1000).toFixed(0)} kbit/s, acks ${s.stats.acks}`);
+      this.lastStats = { rxStream: s.stats.rxStream, videoBytes: s.stats.videoBytes, at: now };
+    }
+  }
+
+  stop(): void {
+    this.closed = true;
+    if (this.ackTimer) clearInterval(this.ackTimer);
+    if (this.manageTimer) clearTimeout(this.manageTimer);
+    if (this.stallTimer) clearInterval(this.stallTimer);
+    this.ackTimer = this.manageTimer = this.stallTimer = null;
+    this.sock?.close();
+    this.sock = null;
+    this.session = null;
+    this.paramsSeen = false;
+    this.state.video = false;
+    this.state.open = false;
+    this.emit('state', { ...this.state });
+  }
+
+  get stats(): { rx: number; rxStream: number; videoBytes: number; acks: number; credit: number | undefined } {
+    const s = this.session;
+    return {
+      rx: s?.stats.rx ?? 0,
+      rxStream: s?.stats.rxStream ?? 0,
+      videoBytes: s?.stats.videoBytes ?? 0,
+      acks: s?.stats.acks ?? 0,
+      credit: s?.credit(),
+    };
+  }
+}
+
+/**
+ * Offset of the first NAL that starts with an SPS (type 7), or -1. A stream
+ * joined mid-GOP with no parameter set decodes to nothing, so the first bytes of
+ * a session are dropped until one shows up; the encoder re-sends SPS/PPS every
+ * 45 frames (1.8 s), so the wait is bounded.
+ */
+export function findParamStart(b: Uint8Array): number {
+  for (let i = 0; i + 4 < b.length; i++) {
+    const sc = b[i] === 0 && b[i + 1] === 0 && (b[i + 2] === 1 ? 3 : b[i + 2] === 0 && b[i + 3] === 1 ? 4 : 0);
+    if (!sc) continue;
+    if ((b[i + sc]! & 0x1f) === 7) return i;
+    i += sc - 1;
+  }
+  return -1;
+}
+
+/** First printable ASCII run after `skip` bytes — the `c0/00` model string and
+ *  the `00/3f` buffer names. The 4-byte binary header before the model can end on
+ *  a byte that happens to be printable (`0x58` = 'X'), so skipping it matters. */
+export function asciiRun(b: Uint8Array, skip = 0, min = 4): string | null {
+  let run = '';
+  for (const c of b.subarray(skip)) {
+    if (c >= 0x20 && c < 0x7f) run += String.fromCharCode(c);
+    else {
+      if (run.length >= min) return run;
+      run = '';
+    }
+  }
+  return run.length >= min ? run : null;
+}

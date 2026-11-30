@@ -14,6 +14,7 @@
     "dev:gateway": "npm run dev -w @rmw/gateway --",
     "dev:web": "npm run dev -w @rmw/web",
     "mock": "npm run mock -w @rmw/gateway",
+    "mock:swv2": "npm run mock:swv2 -w @rmw/gateway",
     "start": "npm run start -w @rmw/gateway --"
   }
 }

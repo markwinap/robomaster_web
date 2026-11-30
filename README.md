@@ -100,7 +100,37 @@ have root SSH, the repo also ships an on-device bridge:
 > transport and never answered — checked against receivers `0x09`, `0x01`,
 > `0x28`, `0xa9`, `0x07` and `0x03`. So 10607 is a read-only observation path,
 > not a control door, and it does not remove the need for the bridge or the
-> cable.
+> cable. It does, however, carry the camera — see below.
+
+### Camera on firmware with no media service: `--swv2`
+
+That same UDP **10607** answers a bare `sw_v2_proto` manage request with the
+camera: **1280x720 25 fps plaintext H.264** (Main@L4.1) plus `40/48` telemetry
+pushes, with no key, no app connected, nothing installed on the robot and no
+root. The gateway takes it beside whatever control transport you are on:
+
+```sh
+npm run start -- --robot 192.168.1.172 --conn sta --bridge --swv2
+```
+
+`--swv2` implies `--no-media` (one source for the browser's video tag) and leaves
+`--serial` alone, because 10607 is a network path. Measured on hardware over four
+20 s runs: 1 928 packets / 1 006 kbit/s / 566 frames for a manage request alone.
+
+| flag | meaning |
+|---|---|
+| `--swv2` | take video + `40/48` telemetry from UDP 10607 |
+| `--swv2-ack <hz>` | ack rate, 2–20, default 10 — **this is the bandwidth throttle**: 1 Hz ≈ 1.0 Mbit/s, 10 Hz ≈ 2.0 Mbit/s, both at 25 fps |
+| `--swv2-arm` | also open the app's second link (`0x71ec`) and arm the media host, which returns the `c0/00` camera capability report (model `W0607_1860AC01`); not needed for video |
+| `--swv2-frames` | relay the raw DUML v2 frames to the browser for debugging |
+
+No robot on hand? The same mock protocol models the flow control, so the whole
+path is testable offline:
+
+```sh
+npm run mock:swv2                                  # terminal 1
+npm run start -- --robot 127.0.0.1 --swv2          # terminal 2
+```
 
 1. Deploy and start the bridge (exposes UDP 20020/30030, relays to the bus):
    ```sh
@@ -155,14 +185,17 @@ packages/core      zero-dependency DUML codec: CRC8/CRC16 (DJI-table-identical),
                    frame encode/decode, stream deframer for byte-stream carriers
                    (SOF resync), packid addressing, every command builder,
                    telemetry subject parsers, incremental Annex-B → WebCodecs
-                   chunker (SPS/PPS → avcC). Shared by browser and gateway.
+                   chunker (SPS/PPS → avcC). Plus the `sw_v2_proto` (UDP 10607)
+                   packet codec, DUML v2 frame codec and the slide-window
+                   session state machine. Shared by browser and gateway.
 packages/gateway   Node: RobotLink session state machine (3f/d4 → bind → 48/01
                    node pin → 1 Hz heartbeat → 3f/d1 SDK mode → 48/03 subs),
                    over a Transport seam — UdpTransport (network SDK) or
                    SerialTransport (USB gadget, stty raw 8N1 + fs reads, no
-                   native dependency). Velocity failsafe, video/audio
-                   arm-and-connect with re-arm, WS bridge + static hosting.
-                   Plus the mock robot.
+                   native dependency). SwV2MediaLink: the 10607 camera +
+                   telemetry carrier, with the ack window that keeps it flowing.
+                   Velocity failsafe, video/audio arm-and-connect with re-arm,
+                   WS bridge + static hosting. Plus both mock robots.
 packages/web       Vite + vanilla TS portal. WebCodecs pipeline, Web Audio,
                    keyboard/gamepad/pointer input, HUD.
 ```
@@ -208,12 +241,44 @@ packages/web       Vite + vanilla TS portal. WebCodecs pipeline, Web Audio,
   never answers, and the stream carries occasional plain-ASCII status text the
   deframer reports as `UNSYNCED` — that is not corruption
 
+And for the 10607 `sw_v2_proto` media carrier:
+
+- **flow control is a 99-packet stop-and-wait window**: the robot sends 99
+  type-2 packets and goes silent. Our type-4 ack's **channel slot 0** must carry
+  the `seq_field` of the last type-2 packet *we received* (it advances by 8 per
+  packet, in 13-bit counter space). Copying the robot's own slot 0 — the obvious
+  guess — buys credit exactly once and then the stream dies; the gateway's mock
+  robot reproduces that trap so the rule stays tested. The ack *rate* is the
+  throttle and the encoder rate-controls to it: 4 442 B/frame at 1 ack/s vs
+  8 868 B/frame at 10 ack/s, both at 25 fps
+- **type-2 video has no per-packet framing at all**: body is
+  `u16 prev | u16 cur | u32 0 | u16 ctr | u16 x` then raw Annex-B that simply
+  continues in the next packet, so NAL units straddle packet boundaries. The
+  gateway concatenates, the browser's `AnnexBParser` splits
+- **the encoder emits no IDR frames**: 45-frame rolling intra refresh, with
+  SPS/PPS (headers `0x27`/`0x28` — `nal_ref_idc` 0, not the usual `0x67`) every
+  1.8 s. A stream joined mid-GOP decodes to nothing until the next parameter
+  set, so the gateway drops bytes until it sees an SPS, and the browser's
+  `keyFrame` only fires on those SPS/PPS-prefixed slices — that 1.8 s is the
+  resync cost
+- `link_id` is an **opaque tag the robot echoes and never validates** — the
+  reference client's `LINK_ID = 0x441d` is byte-swapped against the app's wire
+  `44 1d` and still streams, because the session is only self-consistent
+
 ## Status
 
 Works end-to-end against the mock robot (`npm test`) **and against a real S1**
 (fw 00.06.0521, STA). Two transports are hardware-verified: the bus bridge over
 the network, and the USB gadget with `--serial` — handshake, telemetry
 (attitude/velocity/gimbal/ESC/battery/TOF at 10 Hz), drive, gimbal goto +
-velocity + recenter, and LEDs. Video is unavailable on that firmware (no media
-service), so both paths run with `--no-media`. The shooter command path is wired
-(receiver 2300) but was not fired during testing.
+velocity + recenter, and LEDs. Video is unavailable on that firmware's SDK ports,
+so control runs with `--no-media` and the camera comes from `--swv2`.
+
+The 10607 camera path is hardware-verified with the reference client in the
+research repo (four 20 s sessions, 566 decoded frames, flow control measured
+packet by packet) and pinned byte-for-byte here: a 28 kB video window cut from a
+live session replays through `SwV2MediaLink` into `AnnexBParser` in the test
+suite, against a mock that enforces the same 99-packet window the robot does.
+The gateway's own carrier has not yet been pointed at the robot — that live pass
+is still open. The shooter command path is wired (receiver 2300) but was not
+fired during testing.

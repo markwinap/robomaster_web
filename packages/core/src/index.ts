@@ -5,3 +5,4 @@ export * from './addressing.ts';
 export * from './commands.ts';
 export * from './telemetry.ts';
 export * from './nal.ts';
+export * from './swv2.ts';

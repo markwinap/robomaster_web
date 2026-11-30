@@ -3,7 +3,7 @@
  * robomaster-web gateway entry.
  *
  *   node src/index.ts --robot 192.168.2.1 [--conn ap|sta|rndis] [--ws-port 8080]
- *                     [--udp-port 10333] [--web ../web/dist]
+ *                     [--udp-port 10333] [--web ../web/dist] [--swv2]
  *   node src/index.ts --serial auto        # USB gadget, no network at all
  *                     [--baud 230400] [--ws-port 8080] [--web ../web/dist]
  *
@@ -13,6 +13,16 @@
  * --serial talks to the robot's USB CDC gadget directly (macOS /dev/cu.usbmodem*,
  * Linux /dev/ttyACM*). That is the one control path every firmware has, so it
  * needs no bridge and no network service; it has no camera stream.
+ *
+ * --swv2 is the camera for RECENT firmware. The last public S1 build binds no SDK
+ * port at all — no UDP 20020/30030, no TCP 40921/40922 — so the documented media
+ * path has nothing to dial. UDP 10607 (the DJI app's own `sw_v2_proto` transport)
+ * is open and keyless and serves 720p H.264 plus 40/48 telemetry off a bare
+ * manage handshake, with nothing installed on the robot. It carries no actuation,
+ * so --swv2 runs beside the normal control transport, not instead of it.
+ *   --swv2-ack <hz>   ack rate, the bandwidth throttle: 1 ≈ 1.0 Mbit/s,
+ *                     10 ≈ 2.0 Mbit/s, both at 25 fps (measured on hardware)
+ *   --swv2-frames     relay raw sw_v2 DUML frames to the browser (debug)
  */
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -50,16 +60,23 @@ if (serialArg) {
   console.error(`serial transport: ${serialPath} (no camera over this path)`);
 }
 
+const swV2 = flag('swv2');
+if (swV2 && serialPath) console.error('--swv2 needs the network: the 10607 camera is not reachable over the USB cable');
+
 startGateway({
   robotIp: arg('robot', process.env.ROBOT_IP ?? '192.168.2.1'),
   connection,
   clientPort: Number(arg('udp-port', '10333')),
   wsPort: Number(arg('ws-port', '8080')),
   webDist: path.resolve(here, arg('web', '../../web/dist')),
-  noMedia: flag('no-media'),
+  // --swv2 replaces the TCP 40921 media path, not the control transport: two
+  // video sources on one binary tag would interleave two encodes.
+  noMedia: flag('no-media') || (swV2 && !serialPath),
   busBridge: flag('bridge'),
   serialPath,
   serialBaud: Number(arg('baud', '230400')),
+  swV2: { enable: swV2 && !serialPath, ackHz: Number(arg('swv2-ack', '10')), armMedia: flag('swv2-arm') },
+  swV2Frames: flag('swv2-frames'),
 });
 
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
