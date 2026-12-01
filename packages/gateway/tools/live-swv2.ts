@@ -13,15 +13,20 @@
  * repo measured with (NOTES/14 §1.9): one axis at a time, a settle gap between
  * phases so the motion can be attributed to one channel, and travel held to ~0.6
  * of full scale (≈ ±400 of ±660). Full travel is unwalkable and too fast to judge
- * by eye. Every phase prints its payload hex, which is the same string
- * `sw_v2_client.py --drive` prints, so the two can be compared byte for byte.
+ * by eye — on a normal room floor use `--travel 0.25`. Every phase prints its
+ * payload hex, which is the same string `sw_v2_client.py --drive` prints, so the
+ * two can be compared byte for byte.
  *
- * Judge the result by what the robot does during the announced phase and nothing
- * afterwards — rotation telemetry keeps drifting for seconds after a stop, so
- * peak values across a whole run say nothing.
+ * Each phase also prints what the robot reported back: the 62-byte
+ * VIRTUAL_BUS/DATA_ANALYSIS push carries position (m) and velocity (m/s), decoded
+ * in `@rmw/core`. That report arrives at **1 Hz**, the frequency the subscription
+ * asks for, so `--hold 4` or more is what makes the numbers worth reading; at 2 s
+ * a phase holds ~2 samples. Judge the result by what the robot does during the
+ * announced phase and nothing afterwards — the velocity estimate keeps drifting
+ * for seconds after a stop, so peak values across a whole run say nothing.
  */
 import { createWriteStream } from 'node:fs';
-import { STICK_TRAVEL, stickPack, sticksFromVector, type MotionVector } from '@rmw/core';
+import { STICK_TRAVEL, stickPack, sticksFromVector, type MotionReport, type MotionVector } from '@rmw/core';
 import { SwV2Link } from '../src/swv2.ts';
 
 const argv = process.argv.slice(2);
@@ -85,9 +90,16 @@ if (flag('drive')) {
   console.log(`session open on ${ip}:10607 — ${phases.length} phases, ${HOLD}s hold, ${SETTLE}s settle`);
   console.log(`travel ${TRAVEL} of full scale = ±${Math.round(TRAVEL * STICK_TRAVEL)} counts, `
     + `scale ${SCALE.xy} m/s / ${SCALE.z} deg/s / ${SCALE.pitch} deg/s`);
+  // 48/08 motion reports arrive at the 1 Hz the subscription asked for, so a
+  // 2 s hold yields ~2 samples: enough to say "this phase moved the robot", not
+  // enough to fit a gain. Pass --hold 4 or more when the numbers are the point.
+  const motion: MotionReport[] = [];
+  link.on('motion', (m: MotionReport) => motion.push(m));
+  const f2 = (n: number) => n.toFixed(2);
   let i = 0;
   for (const [label, v] of phases) {
     const ch = sticksFromVector(v, SCALE);
+    const from = motion.length;
     process.stdout.write('\x07'); // bell: the phase boundary should be obvious without watching the terminal
     console.log(`>>> ${++i}/${phases.length}  ${label.padEnd(12)} ${HOLD}s   `
       + `ch ${Object.entries(ch).map(([k, n]) => `${k}=${n}`).join(' ') || 'centred'}   `
@@ -97,11 +109,27 @@ if (flag('drive')) {
     await new Promise((r) => setTimeout(r, HOLD * 1000));
     link.stopAll();
     await new Promise((r) => setTimeout(r, SETTLE * 1000));
+    const win = motion.slice(from);
+    if (!win.length) {
+      console.log('      48/08: no motion report in this window');
+      continue;
+    }
+    const first = win[0]!;
+    const last = win[win.length - 1]!;
+    const peak = (pick: (m: MotionReport) => { x: number; y: number }) =>
+      Math.max(...win.map((m) => Math.max(Math.abs(pick(m).x), Math.abs(pick(m).y))));
+    console.log(`      48/08 x${win.length}  pos Δ ${f2(last.position.x - first.position.x)} `
+      + `${f2(last.position.y - first.position.y)} m   peak |v| ${f2(peak((m) => m.velocityGround))} m/s `
+      + `ground, ${f2(peak((m) => m.velocityBody))} m/s body`);
   }
   const s = link.stats;
   link.stop();
   console.log(`done: ${s.sticks} stick frames sent, ${s.acks} acks, ${s.rxStream} stream packets, `
-    + `${s.videoBytes}B video — the robot should be standing still and level`);
+    + `${s.videoBytes}B video, ${motion.length} motion reports — the robot should be standing `
+    + 'still and level');
+  if (!motion.length)
+    console.log('note: no 62-byte 48/08 push at all, so nothing here is measured — check the '
+      + 'arm sequence subscribed (48/01 + 48/03, NOTES/14 §1.10)');
   process.exit(0);
 }
 

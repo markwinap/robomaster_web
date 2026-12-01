@@ -15,6 +15,7 @@ import {
   seqField,
   stickPack,
   type Channel,
+  type MotionReport,
 } from '@rmw/core';
 import { MockSwV2Robot, fakeAnnexB } from '../src/mock-swv2.ts';
 import { SwV2Link, asciiRun, findParamStart } from '../src/swv2.ts';
@@ -374,4 +375,31 @@ test('a custom stick scale maps the portal’s units onto the same travel', asyn
   assert.equal(robot.lastStick!.offsets[0], -660);
   assert.equal(robot.lastStick!.offsets[6], -660);
   assert.equal(link.sticks.vx, 1.5, 'the HUD reports the command, in the units it was given');
+});
+
+test('the link decodes the robot’s 48/08 motion push into position and velocity', async (t) => {
+  const robot = new MockSwV2Robot();
+  const port = await robot.listen();
+  const link = new SwV2Link({ robotIp: '127.0.0.1', port, ackHz: 10 });
+  t.after(() => {
+    link.stop();
+    robot.close();
+  });
+  const seen: MotionReport[] = [];
+  link.on('motion', (m: MotionReport) => seen.push(m));
+  await link.start();
+  // A real push from an app session (dji_robomaster_re captures/app_all.pcap).
+  robot.pushMotion(unhex('0001b52ee500aefcffff5200c2fe814200000000000001040011'
+    + 'b71a0bbe80c583bd0000000022e0f0b9c82f9639000000009d289cb92a0cedb900000000'));
+  await wait(200);
+  assert.ok(seen.length >= 1, 'motion event fired');
+  const near = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-3, `${a} vs ${b}`);
+  near(seen[0]!.position.x, -0.1358);
+  assert.ok(link.motion, 'the link keeps the last report for a HUD');
+  near(link.motion!.velocityBody.y, -0.0005);
+  // Same command id, 11-byte payload: a different subscription, and not motion.
+  // If this decoded, a HUD would invent position out of an uncharacterised frame.
+  robot.pushMotion(unhex('000a6dfcf8000700f10002'));
+  await wait(150);
+  assert.equal(seen.length, 1, 'the short push must not decode as motion');
 });

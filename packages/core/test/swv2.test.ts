@@ -16,11 +16,13 @@ import {
   SWV2_PORT,
   SWV2_TYPE,
   SWV2_WINDOW,
+  DATA_ANALYSIS_MOTION_LEN,
   SwV2Session,
   buildControl,
   buildManage,
   buildReliable,
   buildStream,
+  decodeDataAnalysis,
   decodeV2All,
   encodeV2,
   parsePacket,
@@ -488,4 +490,42 @@ test('sticksEqual treats centred and absent as the same command', () => {
   assert.ok(sticksEqual({ 1: 5 }, { 1: 5, 4: 0 }));
   assert.ok(!sticksEqual({ 1: 5 }, { 1: 6 }));
   assert.ok(!sticksEqual({}, { 4: 1 }));
+});
+
+test('the captured 62-byte DATA_ANALYSIS push decodes as position + velocity', () => {
+  // Real 48/08 push from an app session (dji_robomaster_re captures/app_all.pcap).
+  const pay = Buffer.from('0001b52ee500aefcffff5200c2fe814200000000000001040011'
+    + 'b71a0bbe80c583bd0000000022e0f0b9c82f9639000000009d289cb92a0cedb900000000', 'hex');
+  assert.equal(pay.length, DATA_ANALYSIS_MOTION_LEN);
+  const m = decodeDataAnalysis(pay)!;
+  assert.equal(m.subMode, 0);
+  assert.equal(m.msgId, 1);
+  const near = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-3, `${a} vs ${b}`);
+  near(m.position.x, -0.1358);
+  near(m.position.y, -0.0643);
+  near(m.velocityGround.x, -0.0005);
+  near(m.velocityGround.y, 0.0003);
+  near(m.velocityBody.x, -0.0003);
+  near(m.velocityBody.y, -0.0005);
+  // The off-by-one trap, on a second frame from the same capture: reading one
+  // byte late (the pre-correction table, which counted cmd_id as payload byte 0)
+  // is not a small error, it is noise.
+  const pay2 = Buffer.from('0001b02ee50089fcffff52005e00824200000000000001040011'
+    + 'ea130bbed9ca83bd0000000004b09438281ffeb800000000dae000390a4b8e3800000000', 'hex');
+  const m2 = decodeDataAnalysis(pay2)!;
+  near(m2.position.x, -0.1358);
+  const late = new DataView(pay2.buffer, pay2.byteOffset, pay2.byteLength).getFloat32(27, true);
+  assert.ok(Math.abs(late) > 1e6, `late read looked sane: ${late}`);
+  // And the structural signature that pins the alignment: the third component of
+  // each vector is exactly zero, in every frame of the capture.
+  const view = new DataView(pay2.buffer, pay2.byteOffset, pay2.byteLength);
+  assert.equal(view.getFloat32(34, true), 0);
+  assert.equal(view.getFloat32(46, true), 0);
+  assert.equal(view.getFloat32(58, true), 0);
+});
+
+test('the 11-byte DATA_ANALYSIS push is not a motion report', () => {
+  // Same command id, different subscription. Its content is not characterised,
+  // so the decoder must refuse rather than invent fields.
+  assert.equal(decodeDataAnalysis(Buffer.from('000a6dfcf8000700f10002', 'hex')), null);
 });

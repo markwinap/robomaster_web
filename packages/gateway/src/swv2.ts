@@ -52,12 +52,14 @@ import {
   SwV2Session,
   V2_CMD_TYPE,
   buildManage,
+  decodeDataAnalysis,
   decodeV2All,
   isV2Ack,
   parsePacket,
   seqField,
   sticksEqual,
   sticksFromVector,
+  type MotionReport,
   type MotionVector,
   type StickChannels,
   type SwV2Packet,
@@ -185,6 +187,14 @@ export class SwV2Link extends EventEmitter {
 
   readonly opts: SwV2Options;
   readonly state: SwV2State = { video: false, open: false, cameraModel: null, control: false };
+
+  /**
+   * Last 48/08 motion report — position in metres, velocity in m/s. Arrives at
+   * the 1 Hz the subscription asked for, so it confirms that a phase moved the
+   * robot; it is far too slow to close a control loop. Null until the first
+   * 62-byte push. `dji_robomaster_re/NOTES/14_raw_protocol_spec.md` §1.10.
+   */
+  motion: MotionReport | null = null;
 
   constructor(opts: SwV2Options) {
     super();
@@ -470,6 +480,15 @@ export class SwV2Link extends EventEmitter {
           this.state.cameraModel = model;
           this.emit('state', { ...this.state });
           this.log('info', `camera capability: ${model}`);
+        }
+      }
+      // VIRTUAL_BUS/DATA_ANALYSIS: the 62-byte motion push. The 11-byte push on
+      // the same id is a different subscription and stays undecoded.
+      if (f.cmdSet === 0x48 && f.cmdId === 0x08) {
+        const m = decodeDataAnalysis(f.payload);
+        if (m) {
+          this.motion = m;
+          this.emit('motion', m);
         }
       }
       this.emit('duml', {

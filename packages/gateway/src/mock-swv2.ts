@@ -28,6 +28,7 @@ import {
   buildControl,
   buildStream,
   decodeV2All,
+  encodeV2,
   parsePacket,
   seqField,
   stickUnpack,
@@ -183,6 +184,18 @@ export class MockSwV2Robot {
     const body = this.video.subarray(off, Math.min(off + chunk, this.video.length));
     this.send(buildStream(seqField(this.streamU & 0x1fff), prev, this.delivered & 0xffff, body, SWV2_LINK));
     this.delivered++;
+  }
+
+  /**
+   * Push a real 48/08 DATA_ANALYSIS motion report, the way the robot does at
+   * 1 Hz. The payload is the 62-byte body behind the v2 header, cmd_id excluded.
+   */
+  pushMotion(payload: Uint8Array): void {
+    const frame = encodeV2({
+      sender: 9, receiver: 2, seq: 0, cmdType: 0x00, cmdSet: 0x48, cmdId: 0x08, payload,
+    });
+    this.send(buildControl(seqField(this.streamU & 0x1fff), this.robotChannels, frame,
+      SWV2_TYPE.R2P_CONTROL, SWV2_LINK));
   }
 
   private send(pkt: Uint8Array): void {

@@ -673,6 +673,49 @@ export function sticksEqual(a: StickChannels, b: StickChannels): boolean {
 }
 
 /**
+ * VIRTUAL_BUS/DATA_ANALYSIS (`0x48`/`0x08`) — the motion feedback this transport
+ * gives back. VERIFIED on the wire plus the on-robot SDK's own parsing.
+ *
+ * The push is `u8 sub_mode, u8 msg_id` then the subscribed records **in
+ * subscription order**. The app subscribes five subjects at 1 Hz; three are named
+ * in the SDK's own uuid table (`battery_info`, `ns_pos`, `ns_vel`) and the record
+ * sizes (10 + 14 + 12 + 24 = 60) put `ns_pos` at payload offset 26 and `ns_vel`
+ * at 38. That is the only alignment in the 62-byte payload that yields sane
+ * floats across a whole capture, and the third component of each vector is
+ * exactly 0.0 in every frame. Reading one byte late returns denormals and 1e+16
+ * garbage, which is the trap: these offsets are payload-relative, cmd_id
+ * excluded. See `dji_robomaster_re/NOTES/14_raw_protocol_spec.md` §1.10.
+ */
+export const DATA_ANALYSIS_MOTION_LEN = 62;
+export const DATA_ANALYSIS_SHORT_LEN = 11;
+
+export interface MotionReport {
+  /** subscription mode / message handle echoed by the push header */
+  subMode: number;
+  msgId: number;
+  /** ns_pos — metres in the robot's own frame, origin wherever it started */
+  position: { x: number; y: number };
+  /** ns_vel[0:12] — velocity in the ground frame, m/s */
+  velocityGround: { x: number; y: number };
+  /** ns_vel[12:24] — velocity in the body frame, m/s */
+  velocityBody: { x: number; y: number };
+}
+
+/** Decode a 62-byte DATA_ANALYSIS push, or null when it is not one. */
+export function decodeDataAnalysis(payload: Uint8Array): MotionReport | null {
+  if (payload.length < DATA_ANALYSIS_MOTION_LEN) return null;
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const f32 = (off: number) => view.getFloat32(off, true);
+  return {
+    subMode: payload[0]!,
+    msgId: payload[1]!,
+    position: { x: f32(26), y: f32(30) },
+    velocityGround: { x: f32(38), y: f32(42) },
+    velocityBody: { x: f32(50), y: f32(54) },
+  };
+}
+
+/**
  * The slide-window session state: our counters, the robot's channel slots, and
  * the stream counter we must ack. Pure — hand it packets, ask it for bytes to
  * send. `SwV2Link` in the gateway is one carrier for it.
