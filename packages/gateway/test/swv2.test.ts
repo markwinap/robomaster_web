@@ -13,10 +13,11 @@ import {
   buildManage,
   parsePacket,
   seqField,
+  stickPack,
   type Channel,
 } from '@rmw/core';
 import { MockSwV2Robot, fakeAnnexB } from '../src/mock-swv2.ts';
-import { SwV2MediaLink, asciiRun, findParamStart } from '../src/swv2.ts';
+import { SwV2Link, asciiRun, findParamStart } from '../src/swv2.ts';
 
 const unhex = (h: string) => Uint8Array.from(h.match(/../g)!.map((x) => parseInt(x, 16)));
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -24,7 +25,7 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 test('sw_v2 link opens the session and keeps the 99-packet window moving', async (t) => {
   const robot = new MockSwV2Robot();
   const port = await robot.listen();
-  const link = new SwV2MediaLink({ robotIp: '127.0.0.1', port, ackHz: 10 });
+  const link = new SwV2Link({ robotIp: '127.0.0.1', port, ackHz: 10 });
   // Always tear down: an un-cleared interval keeps the event loop alive, and the
   // runner then hangs instead of reporting the failure.
   t.after(() => {
@@ -60,7 +61,7 @@ test('sw_v2 link opens the session and keeps the 99-packet window moving', async
   // Nothing is emitted before the first SPS, and the reassembled stream is whole.
   const all = Buffer.concat(chunks);
   assert.equal(findParamStart(all), 0, 'emission starts at an SPS, not a mid-GOP slice');
-  assert.ok(all.includes(unhex('00000001419a')), 'slice NALs survive the packet split');
+  assert.ok(all.includes(Buffer.from(unhex('00000001419a'))), 'slice NALs survive the packet split');
   assert.ok(link.stats.videoBytes > 0 && link.stats.rxStream > SWV2_WINDOW);
 });
 
@@ -69,7 +70,7 @@ test('the credit guard acks early when the window runs out', async (t) => {
   const port = await robot.listen();
   // 1 Hz: the timer alone can only produce a couple of acks here, yet the robot
   // halts at 99 unacked packets, so the guard has to ack on credit exhaustion.
-  const link = new SwV2MediaLink({ robotIp: '127.0.0.1', port, ackHz: 1 });
+  const link = new SwV2Link({ robotIp: '127.0.0.1', port, ackHz: 1 });
   t.after(() => {
     link.stop();
     robot.close();
@@ -153,7 +154,7 @@ test('a real 28 kB video window survives the link byte-for-byte and parses', asy
 
   const robot = new MockSwV2Robot(fixture);
   const port = await robot.listen();
-  const link = new SwV2MediaLink({ robotIp: '127.0.0.1', port, ackHz: 10 });
+  const link = new SwV2Link({ robotIp: '127.0.0.1', port, ackHz: 10 });
   t.after(() => {
     link.stop();
     robot.close();
@@ -213,7 +214,7 @@ test('sw_v2 reports the stream-counter gap that is the only sign of lost video b
   const robot = new MockSwV2Robot();
   robot.dropAt = 5; // the counter advances, the bytes do not
   const port = await robot.listen();
-  const link = new SwV2MediaLink({ robotIp: '127.0.0.1', port, ackHz: 10 });
+  const link = new SwV2Link({ robotIp: '127.0.0.1', port, ackHz: 10 });
   t.after(() => {
     link.stop();
     robot.close();
@@ -226,4 +227,151 @@ test('sw_v2 reports the stream-counter gap that is the only sign of lost video b
 
   assert.equal(robot.dropped, 1, 'the mock lost exactly one packet');
   assert.deepEqual(gaps, [1], 'the link inferred that one hole from the counter jump alone');
+});
+
+/**
+ * The control path: the link streams the app's own `00/01` stick frame, so the
+ * robot is driven with no SDK service and nothing installed on it (NOTES/14 §1.9).
+ *
+ * What this proves is the wire, not the motion — the mock never moves, and it does
+ * not model hdvt's mask gate. The bytes are the whole contract: a real robot reads
+ * exactly these and nothing else. The golden payload below is the reference
+ * codec's encoding of ch1=+660, ch6=-660 at mask 3, i.e. full forward plus full
+ * clockwise yaw.
+ */
+const STICK_DRIVE_HEX = '040300a4340001084000b225';
+const STICK_REST_HEX = '040000042000010840000210';
+/** decoded offsets → the sparse channel set an encoder was handed */
+const deflected = (offsets: number[]) =>
+  Object.fromEntries([...offsets.entries()].filter(([, v]) => v)) as Record<number, number>;
+
+test('the link streams the app’s stick frame, and it doubles as the flow-control ack', async (t) => {
+  const robot = new MockSwV2Robot();
+  const port = await robot.listen();
+  const link = new SwV2Link({ robotIp: '127.0.0.1', port, ackHz: 10 });
+  t.after(() => {
+    link.stop();
+    robot.close();
+  });
+  link.on('video', () => {});
+  await link.start();
+  assert.equal(link.state.control, true, 'the stick stream is armed with the session');
+
+  link.drive(3.5, 0, 600); // full forward + full counter-clockwise, the SDK command maxima
+  await wait(500);
+
+  assert.ok(robot.stickFrames >= 10, `${robot.stickFrames} stick frames in 300 ms — 50 Hz is the app's rate`);
+  assert.deepEqual([...robot.stickSenders], [0x02], 'from the mobile packid');
+  assert.deepEqual([...robot.stickReceivers], [0x09], 'to dji_hdvt_uav, the process that actuates');
+  assert.equal(robot.lastStick!.mask, 3, 'both sticks engaged — the gate that can never ignore a channel');
+  assert.equal(robot.lastStick!.valid, true);
+  assert.equal(robot.lastStick!.offsets[1], 660, 'ch1 forward');
+  assert.equal(robot.lastStick!.offsets[6], -660, 'ch6 is clockwise-positive, so a CCW command goes out negative');
+  assert.equal(Buffer.from(stickPack(deflected(robot.lastStick!.offsets), 3))
+    .toString('hex'), STICK_DRIVE_HEX, 'the frame the robot receives is the reference codec’s bytes');
+
+  // The reason one session carries control and video: a stick frame is a type-4
+  // packet carrying the ack slots, so streaming it at 50 Hz keeps the 99-packet
+  // window sliding on its own.
+  assert.ok(robot.acceptedAcks > 0, 'the robot accepted stick frames as acks');
+  assert.ok(robot.delivered > 2 * SWV2_WINDOW, `video kept flowing while driving: ${robot.delivered} packets`);
+  assert.ok(link.stats.sticks >= 10);
+
+  // Centre it: not a new command, just the next tick going out at rest.
+  const drove = robot.stickFrames;
+  link.stopAll();
+  await wait(300);
+  assert.ok(robot.stickFrames > drove, 'the stream keeps running after the command ends');
+  assert.equal(robot.lastStick!.mask, 0, 'back to the app’s at-rest frame');
+  assert.deepEqual(robot.lastStick!.offsets, new Array(7).fill(0));
+  assert.ok(robot.atRestFrames > 0);
+});
+
+test('the idle stream is the app’s at-rest frame, and it is slower than the driving one', async (t) => {
+  const robot = new MockSwV2Robot();
+  const port = await robot.listen();
+  const link = new SwV2Link({ robotIp: '127.0.0.1', port, ackHz: 10 });
+  t.after(() => {
+    link.stop();
+    robot.close();
+  });
+  link.on('video', () => {});
+  await link.start();
+  await wait(600); // never driven at all
+
+  assert.ok(robot.stickFrames >= 4, `${robot.stickFrames} frames in 600 ms ≈ the app's 11 Hz idle`);
+  assert.ok(robot.stickFrames <= 20, `${robot.stickFrames} frames — 50 Hz at rest would be ~30`);
+  assert.equal(robot.atRestFrames, robot.stickFrames, 'every frame at rest is mask 0');
+  assert.equal(Buffer.from(stickPack(deflected(robot.lastStick!.offsets), 0))
+    .toString('hex'), STICK_REST_HEX);
+
+  const idle = robot.stickFrames;
+  link.gimbalSpeed(540); // full pitch rate: ch4, the gimbal axis on this frame
+  await wait(300);
+  assert.ok(robot.stickFrames - idle >= 10, `driving jumps to 50 Hz (${robot.stickFrames - idle} in 300 ms)`);
+  assert.equal(robot.lastStick!.offsets[4], 660, 'head up is ch4 positive');
+  assert.equal(robot.lastStick!.offsets[1], 0, 'and nothing else moves');
+});
+
+test('stop() leaves the robot an explicit at-rest frame rather than relying on silence', async (t) => {
+  const robot = new MockSwV2Robot();
+  const port = await robot.listen();
+  const link = new SwV2Link({ robotIp: '127.0.0.1', port, ackHz: 10 });
+  t.after(() => robot.close());
+  link.on('video', () => {});
+  await link.start();
+  link.drive(0, 3.5, 0);
+  await wait(150);
+  assert.equal(robot.lastStick!.offsets[0], 660, 'strafing left');
+  link.stop();
+  await wait(60); // the at-rest frame is a datagram: give the robot time to read it
+  assert.equal(robot.lastStick!.mask, 0, 'the last thing the robot was told is: nothing held');
+  assert.deepEqual(robot.lastStick!.offsets, new Array(7).fill(0));
+  assert.equal(link.state.control, false);
+});
+
+test('--no-swv2-drive keeps the link a passive listener: no deflected frame ever leaves', async (t) => {
+  const robot = new MockSwV2Robot();
+  const port = await robot.listen();
+  const link = new SwV2Link({ robotIp: '127.0.0.1', port, ackHz: 10, drive: false, pollFrames: 2 });
+  t.after(() => {
+    link.stop();
+    robot.close();
+  });
+  const logs: string[] = [];
+  link.on('log', (l: { level: string; msg: string }) => logs.push(l.msg));
+  link.on('video', () => {});
+  await link.start();
+  assert.equal(link.state.control, false, 'the portal is told this link cannot actuate');
+
+  link.drive(3.5, 3.5, 600);
+  link.gimbalSpeed(540);
+  await wait(400);
+  assert.ok(robot.delivered > SWV2_WINDOW, 'the camera still works — this is a control toggle, not a break');
+  assert.ok(logs.some((m) => m.includes('stick stream is disabled')), 'the drop is reported, not silent');
+  assert.ok(logs.filter((m) => m.includes('stick stream is disabled')).length === 1, 'reported once, not at 20 Hz');
+  // the 1 Hz at-rest poll still rides the acks, exactly as the app's own idle does
+  assert.ok(robot.atRestFrames > 0);
+  assert.equal(robot.atRestFrames, robot.stickFrames, 'nothing but at-rest frames went out');
+  assert.equal(robot.lastStick!.mask, 0);
+});
+
+test('a custom stick scale maps the portal’s units onto the same travel', async (t) => {
+  const robot = new MockSwV2Robot();
+  const port = await robot.listen();
+  // 1.5 m/s full scale: the portal's own speed cap, so a pushed stick is a pushed
+  // stick rather than a fraction of an authority nobody measured.
+  const link = new SwV2Link({ robotIp: '127.0.0.1', port, ackHz: 10, stickScale: { xy: 1.5, z: 300 } });
+  t.after(() => {
+    link.stop();
+    robot.close();
+  });
+  link.on('video', () => {});
+  await link.start();
+  link.drive(1.5, -1.5, 300);
+  await wait(200);
+  assert.equal(robot.lastStick!.offsets[1], 660);
+  assert.equal(robot.lastStick!.offsets[0], -660);
+  assert.equal(robot.lastStick!.offsets[6], -660);
+  assert.equal(link.sticks.vx, 1.5, 'the HUD reports the command, in the units it was given');
 });

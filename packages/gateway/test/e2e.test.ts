@@ -6,6 +6,7 @@ import { WebSocket } from 'ws';
 import * as duml from '@rmw/core';
 import { RobotLink } from '../src/robot.ts';
 import { MockRobot } from '../src/mock-robot.ts';
+import { MockSwV2Robot } from '../src/mock-swv2.ts';
 import { startGateway } from '../src/server.ts';
 import type { Transport } from '../src/transport.ts';
 
@@ -446,5 +447,100 @@ test('the drive deadzone floors sub-threshold vectors to zero on the wire', asyn
   } finally {
     link.close();
     std.stop();
+  }
+});
+
+test('with no SDK session up, the portal’s drive command reaches the robot on the 10607 stick frame', async () => {
+  // The point of the sw_v2 control path. Recent S1 firmware binds no SDK port, so
+  // the documented 3f/21 has nowhere to go and the only thing that moves the robot
+  // with nothing installed on it is the app's own 00/01 frame. There is no
+  // MockRobot here at all: the SDK link is dialling into the void, and the drive
+  // command must still land — on 10607, as a stick frame.
+  const robot = new MockSwV2Robot();
+  const swPort = await robot.listen();
+  const gw = startGateway({
+    robotIp: '127.0.0.1',
+    clientPort: 10_397,
+    connection: 1,
+    noMedia: true,
+    subscriptions: { attitude: 10 },
+    wsPort: 18_097,
+    swV2: { enable: true, port: swPort, ackHz: 10 },
+    driveDeadzone: { xy: 0.05, z: 2 },
+  });
+  gw.link.on('log', () => undefined); // the SDK retries are expected noise here
+  const logs: string[] = [];
+  gw.media!.on('log', (l: { msg: string }) => logs.push(l.msg));
+
+  const settle = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  for (let i = 0; i < 100 && !gw.media!.state.control; i++) await settle(50);
+  assert.ok(gw.media!.state.control, 'the stick stream armed with the 10607 session');
+  assert.equal(gw.link.state.connected, false, 'the SDK session never came up — that is the scenario');
+
+  const ws = new WebSocket('ws://127.0.0.1:18097/ws');
+  // Collect from the first frame, with the listener attached before `open`
+  // resolves: ws can emit the server's synchronous hello in the same tick, and a
+  // listener attached in the await continuation would have already missed it.
+  const seen: Array<Record<string, unknown>> = [];
+  ws.on('message', (b: Buffer | string) => {
+    // The sw_v2 link is carrying video, so this client also gets binary seed and
+    // media frames: only the JSON control frames start with a brace.
+    const s = typeof b === 'string' ? b : b.toString('utf8');
+    if (s.charCodeAt(0) === 0x7b) seen.push(JSON.parse(s));
+  });
+  await new Promise<void>((res, rej) => {
+    ws.on('open', () => res());
+    ws.on('error', rej);
+  });
+  try {
+    for (let i = 0; i < 100 && !seen.some((m) => m.t === 'hello'); i++) await settle(50);
+    const hello = seen.find((m) => m.t === 'hello')!;
+    assert.ok(hello, 'no hello frame');
+    assert.equal(hello.actuation, 'swv2', 'the gateway tells the client which carrier a command will use');
+
+    ws.send(JSON.stringify({ c: 'drive', x: 3.5, y: 0, z: 600 }));
+    await settle(300);
+    assert.ok(robot.stickFrames >= 5, `${robot.stickFrames} stick frames went out`);
+    assert.equal(robot.lastStick!.mask, 3, 'both sticks engaged — the actuation gate');
+    assert.equal(robot.lastStick!.offsets[1], 660, 'ch1: full forward');
+    assert.equal(robot.lastStick!.offsets[6], -660, 'ch6: 600 deg/s CCW is clockwise-negative on this frame');
+    assert.ok(logs.some((m) => m.includes('stick stream armed')), 'the arming is reported once, at open');
+
+    // One session, both jobs: the stick frames are also the acks that keep the
+    // video window sliding, so driving does not starve the camera. The mock stops
+    // at SWV2_WINDOW in flight, so more than a window of growth proves the
+    // stick frames were credited as acks while the stick was being driven.
+    const deliveredBefore = robot.delivered;
+    await settle(600);
+    assert.ok(robot.delivered - deliveredBefore > duml.SWV2_WINDOW,
+      `video kept flowing while driving: ${robot.delivered - deliveredBefore} packets past one window`);
+
+    // The deadzone is a gateway policy, not an SDK-path detail: a drift-sized
+    // vector must not become a live stick count at 50 Hz on either carrier.
+    ws.send(JSON.stringify({ c: 'drive', x: 0.03, y: 0, z: 1.5 }));
+    await settle(200);
+    assert.deepEqual(robot.lastStick!.offsets, new Array(7).fill(0), 'sub-threshold axes floor to centre');
+    assert.equal(robot.lastStick!.mask, 0, 'and the frame goes back to the app’s at-rest shape');
+
+    // stop() has to clear both carriers even though only one ever drove, and the
+    // SDK one is not connected — a throw there would leave the stick latched.
+    ws.send(JSON.stringify({ c: 'drive', x: 0, y: 3.5, z: 0 }));
+    await settle(200);
+    assert.equal(robot.lastStick!.offsets[0], 660, 'strafing left on the stick frame');
+    ws.send(JSON.stringify({ c: 'stop' }));
+    await settle(200);
+    assert.deepEqual(robot.lastStick!.offsets, new Array(7).fill(0), 'stop centred it');
+
+    // The portal's `robot` pill is the SDK session, and on this firmware that
+    // session never comes up — so the gateway has to say out loud when the path
+    // that DOES work goes away, rather than letting it look like a stopped robot.
+    gw.media!.stop();
+    await settle(100);
+    assert.ok(seen.some((m) => m.t === 'actuation' && m.via === 'none'),
+      'the portal is told the control path is gone, not just that the video stopped');
+  } finally {
+    ws.close();
+    gw.close();
+    robot.close();
   }
 });

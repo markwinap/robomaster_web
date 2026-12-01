@@ -3,7 +3,7 @@
  * controller, telemetry HUD, and every control panel.
  */
 import './styles.css';
-import { GatewayConn, type ServerMsg } from './conn.ts';
+import { GatewayConn, type Actuation, type ServerMsg } from './conn.ts';
 import { VideoPipeline, AudioPipeline } from './video.ts';
 import { InputController } from './input.ts';
 import { calibratePad, clearPadCalib, describePadCalib, livePad, savePadCalib } from './padcal.ts';
@@ -114,6 +114,18 @@ function renderState(): void {
   videoWasOn = !!robotState.video;
 }
 
+// The `robot` pill is the SDK session, and on current firmware that session can
+// never come up — the robot binds no SDK port at all. So it says nothing about
+// whether the drive keys do anything. This pill answers the question that
+// matters: which transport a command will ride, right now.
+let actuation: Actuation = 'none';
+function renderActuation(): void {
+  const el = $<HTMLSpanElement>('actuation-status');
+  el.textContent = actuation === 'sdk' ? 'drive · sdk'
+    : actuation === 'swv2' ? 'drive · 10607' : 'no control path';
+  el.className = `pill ${actuation === 'none' ? 'off' : 'on'}`;
+}
+
 // -------------------------------------------------------------- messages -----
 
 conn.onOpen = () => {
@@ -131,7 +143,21 @@ conn.onVideo = (chunk) => video.push(chunk);
 conn.onAudio = (pcm) => audio.push(pcm);
 conn.onJson = (m: ServerMsg) => {
   switch (m.t) {
-    case 'hello': log('info', `gateway → robot ${m.robot.ip}`); break;
+    case 'hello':
+      log('info', `gateway → robot ${m.robot.ip}`);
+      actuation = m.actuation ?? 'none';
+      renderActuation();
+      if (actuation === 'none')
+        log('warn', 'no actuation path: the SDK session is down and the 10607 stick stream is not open');
+      break;
+    case 'actuation':
+      if (m.via !== actuation)
+        log(m.via === 'none' ? 'warn' : 'info', m.via === 'sdk' ? 'commands go via the SDK session'
+          : m.via === 'swv2' ? 'commands go via the app stick frame on UDP 10607'
+            : 'no actuation path — commands are dropped');
+      actuation = m.via;
+      renderActuation();
+      break;
     case 'state': robotState = { ...robotState, ...m }; renderState(); break;
     case 'telemetry': telemetry[m.subject] = m.data; break;
     case 'log': log(m.level, m.msg); break;

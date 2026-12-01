@@ -1,7 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   MANAGE_TAIL,
+  STICK_CHANNELS,
+  STICK_IDLE,
+  STICK_MASK_ALL,
+  STICK_MASK_TRANSLATE,
+  STICK_MASK_TURRET,
+  STICK_TRAVEL,
   SWV2_LINK,
   SWV2_PORT,
   SWV2_TYPE,
@@ -16,6 +23,11 @@ import {
   parsePacket,
   seqField,
   seqOf,
+  stickMaskOf,
+  stickPack,
+  stickUnpack,
+  sticksEqual,
+  sticksFromVector,
   xor8,
 } from '../src/swv2.ts';
 import { AnnexBParser } from '../src/nal.ts';
@@ -277,4 +289,156 @@ test('manage + ack sequence marks the session open', () => {
   assert.equal(req.linkId, 0x71ec);
   s.onRx(parsePacket(V.manageAck)!);
   assert.equal(s.open, true);
+});
+
+/**
+ * The `00/01` stick payload — the app's actuation frame (NOTES/14 §1.9).
+ *
+ * The golden vectors come from `gen_golden_stick.py`, which runs the research
+ * repo's `tools/sw_v2_client.py`: that codec round-trips 6 131 of 6 131 `00/01`
+ * frames captured from the official app against a real S1. So these bytes are the
+ * robot's own input contract, not a reading of the spec.
+ */
+const STICK_GOLDEN = readFileSync(new URL('./fixtures/stick-golden.txt', import.meta.url), 'utf8')
+  .split('\n')
+  .filter((l) => l && !l.startsWith('#'))
+  .map((l) => {
+    const [name, offsets, hex, mask, valid] = l.split('\t');
+    return {
+      name: name!,
+      channels: Object.fromEntries(
+        offsets === '-' ? [] : offsets!.split(',').map((p) => p.split('=')).map(([k, v]) => [Number(k), Number(v)]),
+      ) as Record<number, number>,
+      hex: hex!,
+      mask: Number(mask),
+      valid: valid === '1',
+    };
+  });
+
+test('stick codec reproduces the verified reference on every golden vector', () => {
+  assert.ok(STICK_GOLDEN.length >= 60, `${STICK_GOLDEN.length} cases loaded`);
+  for (const g of STICK_GOLDEN) {
+    // mask/valid are forced from the fixture so the encoder cannot hide a gate
+    // decision behind its own default and still match
+    const forced = stickPack(g.channels, g.mask, g.valid);
+    assert.equal(Buffer.from(forced).toString('hex'), g.hex, `${g.name} encode`);
+    const back = stickUnpack(unhex(g.hex))!;
+    assert.equal(back.mask, g.mask, `${g.name} mask`);
+    assert.equal(back.valid, g.valid, `${g.name} valid`);
+    assert.equal(back.spare, 0, `${g.name} bits 94-95 must stay clear`);
+    const moved = Object.fromEntries([...back.offsets.entries()].filter(([, v]) => v));
+    assert.deepEqual(moved, g.channels, `${g.name} decode`);
+  }
+});
+
+test('the at-rest payload is the app’s own idle constant, byte for byte', () => {
+  // This is the frame the old code called a device-version poll. It is the stick
+  // frame with nothing held, and the app never stops sending it.
+  assert.equal(Buffer.from(stickPack({})).toString('hex'), '040000042000010840000210');
+  assert.equal(Buffer.from(STICK_IDLE).toString('hex'), '040000042000010840000210');
+  const at = stickUnpack(STICK_IDLE)!;
+  assert.equal(at.mask, 0);
+  assert.equal(at.valid, false, 'never set at mask 0 in 6 131 captured frames');
+  assert.deepEqual(at.offsets, new Array(STICK_CHANNELS).fill(0), 'every channel centred');
+  // the bit-10 arithmetic progression that gives the constant its shape: 16 + 11k
+  const set: number[] = [];
+  for (let i = 0; i < 96; i++) if ((STICK_IDLE[i >> 3]! >> (i & 7)) & 1) set.push(i);
+  assert.deepEqual(set.filter((b) => b >= 16), [26, 37, 48, 59, 70, 81, 92],
+    'one bit per channel, step 11 — SBUS channel packing');
+});
+
+test('the mask is derived from the offsets, as the app does', () => {
+  assert.equal(stickMaskOf({}), 0);
+  assert.equal(stickMaskOf({ 1: 1 }), STICK_MASK_TRANSLATE, 'forward stick');
+  assert.equal(stickMaskOf({ 0: -1 }), STICK_MASK_TRANSLATE, 'strafe is the same stick');
+  assert.equal(stickMaskOf({ 4: 1 }), STICK_MASK_TURRET);
+  assert.equal(stickMaskOf({ 6: -1 }), STICK_MASK_TURRET, 'chassis yaw rides the turret stick');
+  assert.equal(stickMaskOf({ 1: 1, 4: 1 }), STICK_MASK_ALL);
+  // the gate, restated as a codec fact: deflected bytes with the bit clear are a
+  // frame the robot reads and ignores
+  const gated = stickUnpack(stickPack({ 1: 660 }, 0))!;
+  assert.equal(gated.offsets[1], 660, 'the deflection is on the wire…');
+  assert.equal(gated.mask, 0, '…and the gate says it does not count');
+});
+
+test('offsets past the app’s travel clamp rather than wrapping through the field', () => {
+  // The 11-bit field wraps: the research tool, which replays captures and never
+  // invents values, sends {1: 2000} as `040100841e00010840000230` — ch1 = -48, a
+  // reverse command born from a caller bug. A driver must not do that, so this
+  // port clamps to ±660 (robomaster_3ds/src/swv2.c does the same). Pinned here so
+  // the divergence from the tool is on the record.
+  assert.equal(Buffer.from(stickPack({ 1: 2000 })).toString('hex'), Buffer.from(stickPack({ 1: 660 })).toString('hex'));
+  assert.equal(Buffer.from(stickPack({ 1: -9000 })).toString('hex'), Buffer.from(stickPack({ 1: -660 })).toString('hex'));
+  assert.equal(stickUnpack(stickPack({ 4: -5000 }))!.offsets[4], -STICK_TRAVEL);
+});
+
+test('a command vector lands on the measured channels, with the yaw sign flipped', () => {
+  // NOTES/14 §1.9 channel map, each axis confirmed by driving it on hardware.
+  assert.deepEqual(sticksFromVector({ vx: 3.5 }), { 1: 660 }, 'forward is ch1');
+  assert.deepEqual(sticksFromVector({ vx: -3.5 }), { 1: -660 });
+  assert.deepEqual(sticksFromVector({ vy: 3.5 }), { 0: 660 }, 'left is ch0, same sign as 3f/21 y');
+  assert.deepEqual(sticksFromVector({ wz: 600 }), { 6: -660 }, 'CCW is ch6 negative — the app turns the chassis');
+  assert.deepEqual(sticksFromVector({ pitch: 540 }), { 4: 660 }, 'head up is ch4');
+  assert.deepEqual(sticksFromVector({}), {}, 'a zero command is centred, not absent-and-stale');
+  assert.deepEqual(sticksFromVector({ vx: 1.75 }), { 1: 330 }, 'half scale is half travel');
+  // a gentler full scale is a per-link choice, and it scales linearly
+  assert.deepEqual(sticksFromVector({ vx: 1.5 }, { xy: 1.5 }), { 1: 660 });
+  assert.deepEqual(sticksFromVector({ vx: 1.5 }, { xy: 3.0 }), { 1: 330 });
+  // and the whole point of the map: one vector, both sticks engaged
+  const both = sticksFromVector({ vx: 3.5, wz: 600 });
+  assert.deepEqual(both, { 1: 660, 6: -660 });
+  assert.equal(stickMaskOf(both), STICK_MASK_ALL);
+});
+
+test('stickPacket puts the frame on the wire exactly as the app does', () => {
+  const s = new SwV2Session({ linkId: SWV2_LINK, seq13: 0x1fef });
+  s.onRx(parsePacket(V.manageAck)!);
+  s.onRx(parsePacket(V.telem1)!); // the robot's channel slots
+  s.onRx(parsePacket(V.stream2)!); // one packet of window debt
+  const robot = parsePacket(V.stream2)!;
+  const raw = s.stickPacket({ 1: 660, 6: -660 });
+  const p = parsePacket(raw)!;
+  assert.equal(p.type, SWV2_TYPE.P2R_CONTROL, 'actuation rides the same type-4 as the acks');
+  assert.equal(p.seqField & ~0x1fff, 0, 'header seq_field stays 0, as on every captured stick packet');
+  assert.equal(p.channels!.length, 3, 'the ack slots go out with it — the frame IS an ack');
+  assert.equal(p.channels![0]!.tx, robot.seqField, 'slot 0 is the stream counter we last received');
+  const frames = decodeV2All(p.frames!);
+  assert.equal(frames.length, 1);
+  assert.deepEqual({ set: frames[0]!.cmdSet, id: frames[0]!.cmdId }, { set: 0x00, id: 0x01 });
+  assert.equal(frames[0]!.sender, 0x02, 'mobile');
+  assert.equal(frames[0]!.receiver, 0x09, 'dji_hdvt_uav, the process that turns sticks into motion');
+  assert.equal(Buffer.from(frames[0]!.payload).toString('hex'), '040300a4340001084000b225');
+  // default gate is both sticks engaged: the one setting that can never gate a
+  // command off, so no client has to track which stick the user is holding
+  assert.equal(stickUnpack(frames[0]!.payload)!.mask, STICK_MASK_ALL);
+  // and it pays for the window, which is why 50 Hz of it never starves the video
+  assert.equal(s.credit(), SWV2_WINDOW, 'the frame paid for the debt the session had');
+  assert.equal(s.stats.acks, 1, 'counted as the ack it is');
+  s.onRx(parsePacket(V.stream2)!);
+  assert.equal(s.credit(), SWV2_WINDOW - 1, 'the next stream packet spends one');
+  s.stickPacket({});
+  assert.equal(s.credit(), SWV2_WINDOW, 'and the next stick frame pays it back');
+});
+
+test('the app’s captured type-4 control packet decodes as a stick frame', () => {
+  // V.control4 is a real app→robot packet from the capture. Its two DUML frames
+  // are `00/01` at-rest frames — proof the codec reads live traffic, not just the
+  // vectors it was generated from.
+  const p = parsePacket(V.control4)!;
+  const frames = decodeV2All(p.frames!);
+  assert.equal(frames.length, 2);
+  for (const f of frames) {
+    assert.deepEqual({ set: f.cmdSet, id: f.cmdId }, { set: 0x00, id: 0x01 });
+    const st = stickUnpack(f.payload)!;
+    assert.equal(st.mask, 0);
+    assert.equal(st.valid, false);
+    assert.deepEqual(st.offsets, new Array(STICK_CHANNELS).fill(0));
+  }
+});
+
+test('sticksEqual treats centred and absent as the same command', () => {
+  assert.ok(sticksEqual({}, { 1: 0 }));
+  assert.ok(sticksEqual({ 1: 5 }, { 1: 5, 4: 0 }));
+  assert.ok(!sticksEqual({ 1: 5 }, { 1: 6 }));
+  assert.ok(!sticksEqual({}, { 4: 1 }));
 });

@@ -25,15 +25,26 @@
  * remote_address at this host and the robot's wl client redials after restarts.
  * Pair with --swv2 for the camera, like --serial.
  *
- * --swv2 is the camera for RECENT firmware. The last public S1 build binds no SDK
- * port at all — no UDP 20020/30030, no TCP 40921/40922 — so the documented media
- * path has nothing to dial. UDP 10607 (the DJI app's own `sw_v2_proto` transport)
- * is open and keyless and serves 720p H.264 plus 40/48 telemetry off a bare
- * manage handshake, with nothing installed on the robot. It carries no actuation,
- * so --swv2 runs beside the normal control transport, not instead of it.
+ * --swv2 is the camera AND the control path on RECENT firmware. The last public S1
+ * build binds no SDK port at all — no UDP 20020/30030, no TCP 40921/40922 — so the
+ * documented media path has nothing to dial and the documented commands have
+ * nowhere to go. UDP 10607 (the DJI app's own `sw_v2_proto` transport) is open and
+ * keyless: a bare manage handshake serves 720p H.264 plus 40/48 telemetry, and the
+ * app's own `00/01` stick frame drives the chassis and gimbal — nothing installed
+ * on the robot, no key, no SDK service. So --swv2 alone is a complete setup.
  *   --swv2-ack <hz>   ack rate, the bandwidth throttle: 1 ≈ 1.0 Mbit/s,
  *                     10 ≈ 2.0 Mbit/s, both at 25 fps (measured on hardware)
  *   --swv2-frames     relay raw sw_v2 DUML frames to the browser (debug)
+ *   --no-swv2-drive   keep the stick stream off: camera only, actuation left to
+ *                     the SDK session / cable / bridge. Use when both paths are up
+ *                     and you want 10607 to stay a passive listener.
+ *   --swv2-stick-hz <hz>    stick frame rate while driving, default 50 — the rate
+ *                     the app itself uses. Rate is not cosmetic: hdvt holds a stick
+ *                     state that expires, so a slow send reads as "not driving".
+ *   --swv2-stick-scale <m/s>  what full stick travel stands for. Default 3.5
+ *                     (the 3f/21 maximum = full authority); 1.5 matches the
+ *                     portal's own stick cap and makes the robot much gentler.
+ *   --swv2-stick-scale-z <deg/s>  same for chassis yaw, default 600.
  *
  * --drive-deadzone-xy <m/s> / --drive-deadzone-z <deg/s> put a floor under
  * every 3f/21: a vector smaller than that is stick or gyro drift, not intent
@@ -107,7 +118,8 @@ if (swV2 && serialPath) {
   // The cable carries control; 10607 is a network port, so the camera still
   // needs the robot's LAN address. This is the pairing current firmware wants:
   // USB control + 10607 camera, with no SDK service anywhere.
-  console.error(`--swv2 + --serial: control on the cable, camera from ${robotIp}:10607 — the robot must also be on the network`);
+  console.error(`--swv2 + --serial: control on the cable (the 10607 stick stream is the fallback `
+    + `while it is down), camera from ${robotIp}:10607 — the robot must also be on the network`);
 }
 
 const gateway = startGateway({
@@ -135,7 +147,17 @@ const gateway = startGateway({
     xy: Number(arg('drive-deadzone-xy', '0')),
     z: Number(arg('drive-deadzone-z', '0')),
   },
-  swV2: { enable: swV2, ackHz: Number(arg('swv2-ack', '10')), armMedia: flag('swv2-arm') },
+  swV2: {
+    enable: swV2,
+    ackHz: Number(arg('swv2-ack', '10')),
+    armMedia: flag('swv2-arm'),
+    drive: !flag('no-swv2-drive'),
+    stickHz: Number(arg('swv2-stick-hz', '50')),
+    stickScale: {
+      xy: Number(arg('swv2-stick-scale', '3.5')),
+      z: Number(arg('swv2-stick-scale-z', '600')),
+    },
+  },
   swV2Frames: flag('swv2-frames'),
 });
 

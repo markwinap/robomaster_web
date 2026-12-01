@@ -1,6 +1,6 @@
 /**
- * SwV2MediaLink — the camera and telemetry carrier on current S1 firmware
- * (dji_robomaster_re NOTES/14_raw_protocol_spec.md §1.3–§1.4).
+ * SwV2Link — the camera, telemetry and stick-control carrier on current S1
+ * firmware (dji_robomaster_re NOTES/14_raw_protocol_spec.md §1.3–§1.4, §1.9).
  *
  * Why this exists: the last public firmware binds **no network SDK port at all**
  * — no UDP 20020/30030, no TCP 40921/40922 — so RobotLink's media path
@@ -9,10 +9,16 @@
  * telemetry, with nothing installed on the robot and no DJI app connected. Four
  * 20 s runs against hardware confirmed it (§1.4.1).
  *
- * It is a **media/telemetry carrier, not a control door**: a `0x3f` RM command
- * sent here is accepted by the transport and never relayed to the mobile path.
- * Actuation still runs over the SDK proxy, the bus bridge, or the USB cable, so
- * this link sits *beside* RobotLink rather than replacing it.
+ * It is also a **control door**, just not the SDK one: a `0x3f` RM command sent
+ * here is accepted by the transport and never relayed to the mobile path, so the
+ * documented command set does not work. What does work is the app's own actuation
+ * frame — DUML `00/01`, a 12-byte stick payload, streamed at 50 Hz in the same
+ * type-4 packets that carry the acks (§1.9). That drives the robot with no key, no
+ * SDK service, no bridge and nothing installed, which is why `drive` and
+ * `gimbal_speed` in server.ts land here when the SDK session is not up.
+ *
+ * A stick frame is itself the flow-control ack, so at 50 Hz the window never
+ * stalls and one session carries control, telemetry and video at once.
  *
  * The two receiver mechanics that decide whether you get video at all:
  *
@@ -35,6 +41,9 @@
 import dgram from 'node:dgram';
 import { EventEmitter } from 'node:events';
 import {
+  STICK_HZ_ACTIVE,
+  STICK_HZ_IDLE,
+  STICK_MASK_ALL,
   SWV2_LINK,
   SWV2_LINK_ALT,
   SWV2_PORT,
@@ -45,6 +54,10 @@ import {
   decodeV2All,
   parsePacket,
   seqField,
+  sticksEqual,
+  sticksFromVector,
+  type MotionVector,
+  type StickChannels,
   type SwV2Packet,
 } from '@rmw/core';
 
@@ -65,8 +78,42 @@ export interface SwV2Options {
    * manage on the control link already streams (§1.4).
    */
   armMedia?: boolean;
-  /** piggyback the app's `00/01` device-version poll on every Nth ack */
+  /** piggyback the app's `00/01` idle stick frame on every Nth ack */
   pollFrames?: number;
+  /**
+   * Arm the `00/01` stick stream — the app's own actuation frame — so `drive` and
+   * `gimbalSpeed` on this link move the robot. Default true. It is the only
+   * actuation path on firmware that binds no SDK port, and it needs nothing on the
+   * robot side.
+   */
+  drive?: boolean;
+  /**
+   * Stick rate while a command is non-zero, default 50 Hz — the rate the official
+   * app uses. Rate is not cosmetic: hdvt holds a stick state that expires, so a
+   * slow send reads as "not driving" (§1.9).
+   */
+  stickHz?: number;
+  /** Stick rate at centre, default 11 Hz — also the app's own idle rate. */
+  stickIdleHz?: number;
+  /**
+   * Engaged-stick mask on every frame, default 3 (both sticks). This is the
+   * actuation gate: mask 0 never moves the robot and a channel whose bit is clear
+   * is ignored, so holding both engaged is the only setting that cannot gate a
+   * command off. Only worth lowering to reproduce a capture byte-for-byte.
+   */
+  stickMask?: 0 | 1 | 2 | 3;
+  /**
+   * What a full stick deflection (±660) stands for, in the portal's units.
+   * Defaults to the SDK command maxima (3.5 m/s, 600 deg/s, 540 deg/s) — full
+   * authority, not a measured calibration. Lower it to make the stick gentler.
+   */
+  stickScale?: { xy?: number; z?: number; pitch?: number };
+  /**
+   * Command floor, same shape and meaning as RobotLink's `driveDeadzone`: a
+   * sub-threshold vector is sensor drift, not intent, and on this transport it
+   * would become a handful of stick counts the robot would chase at 50 Hz.
+   */
+  driveDeadzone?: { xy?: number; z?: number; pitch?: number };
 }
 
 export interface SwV2State {
@@ -74,23 +121,49 @@ export interface SwV2State {
   video: boolean;
   open: boolean;
   cameraModel: string | null;
+  /** the stick stream is armed and the session is open, so drive() reaches the robot */
+  control: boolean;
 }
 
-/** The app's own `00/01` payload, byte-for-byte from the capture (§1.3). */
-const APP_POLL = Uint8Array.from('040000042000010840000210'.match(/../g)!.map((h) => parseInt(h, 16)));
+/**
+ * The app's idle `00/01` payload: every channel centred, mask 0, valid clear.
+ * What earlier read as a device-version poll is the stick frame at rest (§1.9) —
+ * and the app never stops sending it, which is the shape a driver should copy:
+ * hdvt holds a stick state that expires, so an idle stream is part of the protocol.
+ */
+const AT_REST: StickChannels = {};
 
-export class SwV2MediaLink extends EventEmitter {
+export class SwV2Link extends EventEmitter {
   private readonly port: number;
   private readonly ackHz: number;
   private readonly pollFrames: number;
+  private readonly driveEnabled: boolean;
+  private readonly stickHz: number;
+  private readonly stickIdleHz: number;
+  private readonly stickMask: 0 | 1 | 2 | 3;
+  private readonly stickScale: { xy?: number; z?: number; pitch?: number };
+  private readonly deadzone: { xy?: number; z?: number; pitch?: number };
   private sock: dgram.Socket | null = null;
   private session: SwV2Session | null = null;
   private ackTimer: NodeJS.Timeout | null = null;
   private manageTimer: NodeJS.Timeout | null = null;
   private stallTimer: NodeJS.Timeout | null = null;
+  private stickTimer: NodeJS.Timeout | null = null;
   private manageTries = 0;
   private lastRxAt = 0;
   private lastStats = { rxStream: 0, videoBytes: 0, at: 0 };
+  /**
+   * The command the stick stream is currently broadcasting, in the portal's
+   * units. There is no single "send a drive command" packet on this transport:
+   * the command IS the stream, so a new command only replaces what the next tick
+   * sends. That is also why nothing has to be cancelled on shutdown — the stream
+   * falls back to the centred frame.
+   */
+  private stickVector: MotionVector = {};
+  /** tick counter, used to drop to `stickIdleHz` when the vector is centred */
+  private stickTick = 0;
+  private sticksSent = 0;
+  private stickLogged = false;
   /**
    * The stream's own 13-bit counter, one step per packet. It is the only loss
    * signal this protocol offers — there is no retransmission — and a hole lands
@@ -107,7 +180,7 @@ export class SwV2MediaLink extends EventEmitter {
   closed = false;
 
   readonly opts: SwV2Options;
-  readonly state: SwV2State = { video: false, open: false, cameraModel: null };
+  readonly state: SwV2State = { video: false, open: false, cameraModel: null, control: false };
 
   constructor(opts: SwV2Options) {
     super();
@@ -115,6 +188,12 @@ export class SwV2MediaLink extends EventEmitter {
     this.port = opts.port ?? SWV2_PORT;
     this.ackHz = Math.max(2, Math.min(20, opts.ackHz ?? 10));
     this.pollFrames = opts.pollFrames ?? 10;
+    this.driveEnabled = opts.drive ?? true;
+    this.stickHz = Math.max(5, Math.min(100, opts.stickHz ?? STICK_HZ_ACTIVE));
+    this.stickIdleHz = Math.max(1, Math.min(this.stickHz, opts.stickIdleHz ?? STICK_HZ_IDLE));
+    this.stickMask = opts.stickMask ?? STICK_MASK_ALL;
+    this.stickScale = opts.stickScale ?? {};
+    this.deadzone = opts.driveDeadzone ?? {};
   }
 
   private log(level: string, msg: string) {
@@ -165,6 +244,7 @@ export class SwV2MediaLink extends EventEmitter {
 
     this.state.open = true;
     this.state.video = true;
+    this.state.control = this.driveEnabled;
     this.emit('state', { ...this.state });
     this.lastRxAt = Date.now();
     // the throughput sampler needs a real baseline; leaving `at` at 0 makes the
@@ -177,6 +257,12 @@ export class SwV2MediaLink extends EventEmitter {
     const every = Math.round(1000 / this.ackHz);
     this.ackTimer = setInterval(() => this.sendAck(), every);
     this.stallTimer = setInterval(() => this.checkStall(), 2000);
+    if (this.driveEnabled) {
+      this.stickTick = 0;
+      this.stickTimer = setInterval(() => this.sendStick(), Math.round(1000 / this.stickHz));
+      this.log('info', `stick stream armed: 00/01 at ${this.stickHz} Hz driving, `
+        + `${this.stickIdleHz} Hz at rest, mask ${this.stickMask} (the actuation gate)`);
+    }
     if (this.opts.armMedia) this.armMedia();
   }
 
@@ -213,12 +299,93 @@ export class SwV2MediaLink extends EventEmitter {
     const s = this.session;
     if (!s?.open) return;
     this.polls++;
-    if (this.polls % this.pollFrames === 0) {
-      // the app's 1 Hz `00/01` device-version poll, riding the same type-4
-      this.send(s.request(0x00, 0x01, APP_POLL, { receiver: 0x09 }));
+    if (!this.driveEnabled && this.polls % this.pollFrames === 0) {
+      // the app's 1 Hz `00/01` at-rest frame, riding the same type-4. With the
+      // stick stream armed this is redundant — the stream sends this exact frame
+      // at its idle rate — and every extra ack is extra video bandwidth.
+      this.send(s.stickPacket(AT_REST, { mask: 0 }));
       return;
     }
+    // The timer keeps running even while the stick stream is armed, and that is a
+    // bandwidth decision, not a correctness one: a stick frame is an ack too, so
+    // 50 Hz of it slides the window on its own. But the ack *rate* is also the
+    // encoder's throttle, so letting the stream set the cadence would silently
+    // override --swv2-ack and raise the video bitrate while driving. Both go out;
+    // the effective cadence while driving is ackHz + stickHz.
     this.send(s.ackPacket());
+  }
+
+  /**
+   * One tick of the stick stream. Rate is the whole trick: the app runs this
+   * frame at ~50 Hz while driving and drops to ~11 Hz at rest, and hdvt holds a
+   * stick state that expires, so a slow send reads as "not driving".
+   *
+   * At rest the frame is the app's own idle constant — mask 0, valid clear —
+   * because that is what the capture shows. While driving the mask is held at
+   * `stickMask` (default 3): the mask is the actuation gate, and both bits set is
+   * the one setting that can never gate a channel off.
+   */
+  private sendStick(): void {
+    const s = this.session;
+    if (!s?.open || this.closed) return;
+    const ch = sticksFromVector(this.stickVector, this.stickScale);
+    const driving = !sticksEqual(ch, AT_REST);
+    this.stickTick++;
+    if (!driving) {
+      const every = Math.max(1, Math.round(this.stickHz / this.stickIdleHz));
+      if (this.stickTick % every) return;
+    }
+    this.send(s.stickPacket(ch, { mask: driving ? this.stickMask : 0 }));
+    this.sticksSent++;
+  }
+
+  /**
+   * Chassis command, same units as the SDK's 3f/21: m/s forward, m/s left,
+   * deg/s CCW. It becomes ch1 / ch0 / ch6 on the stick frame — note ch6 is
+   * clockwise-positive, so the yaw sign flips on the way out.
+   */
+  drive(x: number, y: number, zDegPerSec: number): void {
+    if (!this.driveEnabled) {
+      if (!this.stickLogged) {
+        this.stickLogged = true;
+        this.log('warn', 'sw_v2 drive ignored: the stick stream is disabled on this link');
+      }
+      return;
+    }
+    // Same floor as the SDK path: a drifting yaw estimate of ~1.25 deg/s on a
+    // still robot would otherwise become a live stick count 50 times a second.
+    const dz = this.deadzone;
+    if (Math.abs(x) < (dz.xy ?? 0)) x = 0;
+    if (Math.abs(y) < (dz.xy ?? 0)) y = 0;
+    if (Math.abs(zDegPerSec) < (dz.z ?? 0)) zDegPerSec = 0;
+    this.stickVector = { ...this.stickVector, vx: x, vy: y, wz: zDegPerSec };
+    if (!this.session?.open) this.log('warn', 'sw_v2 drive before the session is open — the frame is not queued');
+  }
+
+  /**
+   * Gimbal pitch rate in deg/s, up positive → ch4. There is no gimbal-yaw or
+   * roll channel on this frame: the app turns the head by rotating the chassis,
+   * so `yaw` belongs to drive(), not here.
+   */
+  gimbalSpeed(pitchDegPerSec: number): void {
+    if (!this.driveEnabled) return;
+    if (Math.abs(pitchDegPerSec) < (this.deadzone.pitch ?? 0)) pitchDegPerSec = 0;
+    this.stickVector = { ...this.stickVector, pitch: pitchDegPerSec };
+  }
+
+  /**
+   * Centre everything. On this transport that is not a special command — it is
+   * the at-rest frame the stream sends anyway — so calling it is about latency,
+   * not correctness: the next tick goes out centred instead of the previous
+   * vector.
+   */
+  stopAll(): void {
+    this.stickVector = {};
+  }
+
+  /** The command the stream is broadcasting, for the portal's HUD. */
+  get sticks(): MotionVector {
+    return { ...this.stickVector };
   }
 
   private onMessage(b: Buffer, rinfo: dgram.RemoteInfo): void {
@@ -318,6 +485,7 @@ export class SwV2MediaLink extends EventEmitter {
       const by = s.stats.videoBytes - this.lastStats.videoBytes;
       this.log('info', `sw_v2 ${pk} stream packets in ${dt.toFixed(0)}s = `
         + `${((by * 8) / dt / 1000).toFixed(0)} kbit/s, acks ${s.stats.acks}`
+        + (this.driveEnabled ? `, stick frames ${this.sticksSent}` : '')
         + (this.gapCount ? `, seq gaps ${this.gapCount} (${this.lostPkts} packets lost)` : ', no seq gaps'));
       this.lastStats = { rxStream: s.stats.rxStream, videoBytes: s.stats.videoBytes, at: now };
     }
@@ -328,17 +496,35 @@ export class SwV2MediaLink extends EventEmitter {
     if (this.ackTimer) clearInterval(this.ackTimer);
     if (this.manageTimer) clearTimeout(this.manageTimer);
     if (this.stallTimer) clearInterval(this.stallTimer);
-    this.ackTimer = this.manageTimer = this.stallTimer = null;
-    this.sock?.close();
+    if (this.stickTimer) clearInterval(this.stickTimer);
+    this.ackTimer = this.manageTimer = this.stallTimer = this.stickTimer = null;
+    // A stopped stream is not a proven stop: nothing on this transport says what
+    // hdvt does with a stick state it stops receiving, so leave the robot the
+    // at-rest frame explicitly rather than rely on silence.
+    const s = this.session;
+    const sock = this.sock;
+    const last = s?.open && this.driveEnabled && !sticksEqual(sticksFromVector(this.stickVector, this.stickScale), AT_REST)
+      ? s.stickPacket(AT_REST, { mask: 0 })
+      : null;
+    this.stickVector = {};
     this.sock = null;
     this.session = null;
     this.paramsSeen = false;
     this.state.video = false;
     this.state.open = false;
+    this.state.control = false;
     this.emit('state', { ...this.state });
+    // The frame has to be handed to the kernel before the socket goes away —
+    // closing first can discard it, and a discarded at-rest frame is a robot that
+    // keeps its last command for as long as hdvt's stick state survives.
+    if (last && sock) sock.send(last, this.port, this.opts.robotIp, () => sock.close());
+    else sock?.close();
   }
 
-  get stats(): { rx: number; rxStream: number; videoBytes: number; acks: number; credit: number | undefined } {
+  get stats(): {
+    rx: number; rxStream: number; videoBytes: number; acks: number; credit: number | undefined;
+    sticks: number;
+  } {
     const s = this.session;
     return {
       rx: s?.stats.rx ?? 0,
@@ -346,6 +532,7 @@ export class SwV2MediaLink extends EventEmitter {
       videoBytes: s?.stats.videoBytes ?? 0,
       acks: s?.stats.acks ?? 0,
       credit: s?.credit(),
+      sticks: this.sticksSent,
     };
   }
 }

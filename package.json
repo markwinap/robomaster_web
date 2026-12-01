@@ -16,6 +16,7 @@
     "mock": "npm run mock -w @rmw/gateway",
     "mock:swv2": "npm run mock:swv2 -w @rmw/gateway",
     "live:swv2": "npm run live:swv2 -w @rmw/gateway --",
+    "live:stick": "npm run live:stick -w @rmw/gateway --",
     "live:ws": "npm run live:ws -w @rmw/gateway --",
     "live:actuate": "npm run live:actuate -w @rmw/gateway --",
     "wire:record": "npm run wire:record -w @rmw/gateway --",

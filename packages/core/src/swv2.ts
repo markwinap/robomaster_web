@@ -23,16 +23,23 @@
  *    within 1.8 s. Do require SPS/PPS, which the robot re-sends every 45 frames
  *    as a parameter refresh rather than at a keyframe.
  *
- * What this channel is NOT: a control door. A `0x3f` RM command sent here is
+ * What this channel is NOT: an SDK door. A `0x3f` RM command sent here is
  * accepted by the transport (no NAK, telemetry keeps flowing) and never answered
- * — checked against receivers 0x09, 0x01, 0x28, 0xa9, 0x07 and 0x03. It serves
- * the app's own traffic: `00/*` reads, `40/*` config, `40/48` telemetry pushes,
- * `c0/00` camera capability, and video. So actuation still needs the SDK proxy,
- * the bus bridge, or the USB cable.
+ * — checked against receivers 0x09, 0x01, 0x28, 0xa9, 0x07 and 0x03. So the
+ * documented command set (`3f/21` velocity, `04/0c` gimbal speed, …) does not
+ * work here, and neither does anything else in that family.
  *
- * This module is pure: builders, parsers and the counter/ack state machine, with
- * no I/O, so the flow-control rule is unit-testable byte-for-byte. The carrier
- * lives in the gateway (`SwV2MediaLink`).
+ * What it IS: the app's own control channel, and the app actuates the robot with
+ * one frame — DUML `00/01`, a 12-byte stick payload (§1.9, `stickPack` below).
+ * That is keyless, needs no SDK service, no bridge and nothing installed on the
+ * robot, and it rides the same session as the video: a stick frame is a type-4
+ * packet, so at 50 Hz it doubles as the flow-control ack. Verified on hardware —
+ * the robot drives off a bare manage handshake plus stick frames.
+ *
+ * This module is pure: builders, parsers, the stick codec and the counter/ack
+ * state machine, with no I/O, so the flow-control rule and the stick packing are
+ * unit-testable byte-for-byte. The carrier lives in the gateway
+ * (`SwV2Link`).
  */
 import { crc16 } from './crc.ts';
 
@@ -440,9 +447,183 @@ export function decodeV2All(buf: Uint8Array): V2Frame[] {
 }
 
 /**
+ * The actuation frame: DUML `00/01`, flags 0x20, mobile 0x02 → hdvt 0x09, in a
+ * **type-4** packet, one frame per stick sample — ~50 Hz while driving, ~11 Hz
+ * idle (measured over 6 131 captured frames, 22.6 Hz average). The payload is
+ * exactly 12 bytes, a 96-bit little-endian bitfield (NOTES/14 §1.9):
+ *
+ *   bit 0..15    u16: bit 2 always set; bits 8-9 = the engaged-stick mask
+ *   bit 16+11k   channel k, 11 bits, LSB-first, k = 0..6, centre 1024
+ *   bit 93       valid: set whenever the mask is non-zero, never at mask 0
+ *   bit 94..95   always zero
+ *
+ * 16 + 7*11 + 3 = 96 bits, which is why the idle constant
+ * `040000042000010840000210` has its set bits at 2, 26, 37, 48, 59, 70, 81, 92 —
+ * an arithmetic progression step 11, each one the bit-10 of a channel. That is
+ * SBUS channel packing, and it matches hdvt's own packer (`FUN_00035e68` builds
+ * `(v & 0x7ff) << 0xb` words), so the app sends a compact RC frame and hdvt turns
+ * it into chassis and gimbal motion itself.
+ *
+ * **The mask is the actuation gate**, not a status field. Six forced-mask runs
+ * judged on telemetry spread: ch1 at mask 0 is dead flat, ch1 at mask 2 (the
+ * other stick's bit) is dead, ch6 at mask 1 is dead, mask 3 drives everything.
+ * A deflected channel with its mask bit clear never actuates — replaying captured
+ * stick bytes at mask 0 reaches the robot, gets answered, and does nothing. Send
+ * mask 3 and no client has to track which stick is being held.
+ *
+ * Channel map, VERIFIED live with the robot on the ground, offsets from centre,
+ * full app travel ±660 (observed min 364, max 1684):
+ *
+ *   ch1 chassis forward   + = forward
+ *   ch0 chassis strafe    + = left      (same sign as 3f/21 y)
+ *   ch6 chassis yaw       + = clockwise seen from above (3f/21 z negated)
+ *   ch4 gimbal pitch      + = head up   (a rate: ±660 held 10 s drives to stops)
+ *   ch2, ch3, ch5         never leave centre in the app; never decoded
+ *
+ * There is no gimbal-yaw channel: the app turns the head by rotating the
+ * chassis, which is why ch6 is a chassis axis.
+ */
+export const STICK_PAYLOAD_LEN = 12;
+export const STICK_CENTRE = 1024;
+/** Measured app travel, so an offset beyond it is something the robot never saw. */
+export const STICK_TRAVEL = 660;
+export const STICK_CHANNELS = 7;
+export const STICK_MASK_TRANSLATE = 1; // bit0: ch0/ch1 held
+export const STICK_MASK_TURRET = 2; // bit1: ch4/ch6 held
+export const STICK_MASK_ALL = 3;
+/** Send rates the app itself uses for this frame. */
+export const STICK_HZ_ACTIVE = 50;
+export const STICK_HZ_IDLE = 11;
+
+function unhex(h: string): Uint8Array {
+  return Uint8Array.from(h.match(/../g)!.map((x) => parseInt(x, 16)));
+}
+
+/** The app's idle constant: every channel centred, mask 0, valid clear. */
+export const STICK_IDLE: Uint8Array = unhex('040000042000010840000210');
+
+/** Channel offsets from centre, signed. Sparse: absent or 0 sits at centre. */
+export type StickChannels = Record<number, number>;
+
+export interface StickFrame {
+  mask: number;
+  valid: boolean;
+  /** bits 94-95, zero on every captured frame */
+  spare: number;
+  /** offsets from centre, index = channel */
+  offsets: number[];
+}
+
+/** The mask a set of offsets implies — what the app sends. */
+export function stickMaskOf(ch: StickChannels): number {
+  let m = 0;
+  if (ch[0] || ch[1]) m |= STICK_MASK_TRANSLATE;
+  if (ch[4] || ch[6]) m |= STICK_MASK_TURRET;
+  return m;
+}
+
+/**
+ * Encode a 12-byte `00/01` stick payload.
+ *
+ * `mask` defaults to whatever the offsets imply (what the app does); pass
+ * `STICK_MASK_ALL` to hold both sticks engaged, which is what a driver should
+ * send — hdvt reads the mask, and mask 3 means no channel is ever gated off.
+ * `valid` defaults to `mask !== 0`: never set on a mask-0 frame in 6 131
+ * captured frames.
+ *
+ * Offsets are clamped to ±STICK_TRAVEL, deliberately: the wire field is 11 bits,
+ * so an unclamped offset wraps through the field and comes out as a deflection in
+ * the opposite direction — 2000 becomes a reverse command.
+ */
+export function stickPack(ch: StickChannels, mask: number | null = null, valid: boolean | null = null): Uint8Array {
+  const m = mask === null ? stickMaskOf(ch) : mask & 3;
+  const v = valid === null ? m !== 0 : valid;
+  let bits = 0x0004n | (BigInt(m) << 8n);
+  for (let k = 0; k < STICK_CHANNELS; k++) {
+    const want = ch[k] ?? 0;
+    const off = Math.max(-STICK_TRAVEL, Math.min(STICK_TRAVEL, Math.round(want)));
+    bits |= (BigInt(STICK_CENTRE + off) & 0x7ffn) << (16n + BigInt(11 * k)); // 11-bit field
+  }
+  if (v) bits |= 1n << 93n;
+  const out = new Uint8Array(STICK_PAYLOAD_LEN);
+  // little-endian: byte 0 holds bits 0..7. The idle constant starts `04 00`, and
+  // the field's shape (bit 2 set, then the channel bits) is only readable this way.
+  for (let i = 0; i < STICK_PAYLOAD_LEN; i++) {
+    out[i] = Number(bits & 0xffn);
+    bits >>= 8n;
+  }
+  return out;
+}
+
+/** Decode a `00/01` payload, or null when it is not one (length is the test). */
+export function stickUnpack(payload: Uint8Array): StickFrame | null {
+  if (payload.length !== STICK_PAYLOAD_LEN) return null;
+  let bits = 0n;
+  for (let i = STICK_PAYLOAD_LEN - 1; i >= 0; i--) bits = (bits << 8n) | BigInt(payload[i]!);
+  const offsets: number[] = [];
+  for (let k = 0; k < STICK_CHANNELS; k++)
+    // 0x7ff, not a wider mask: reading past bit 10 of a channel pulls in the next
+    // channel's low bits, which is how a centred channel reports a deflection
+    offsets.push(Number((bits >> BigInt(16 + 11 * k)) & 0x7ffn) - STICK_CENTRE);
+  return {
+    mask: Number((bits >> 8n) & 3n),
+    valid: ((bits >> 93n) & 1n) === 1n,
+    spare: Number((bits >> 94n) & 3n),
+    offsets,
+  };
+}
+
+/**
+ * Full-scale command that a full stick deflection (±660) stands for. These are
+ * the wire maxima of the equivalent SDK commands (3f/21: ±3.5 m/s, ±600 deg/s;
+ * 04/0c speed: 0-540 deg/s), NOT a measured stick-to-m/s calibration: the stick
+ * frame is a position-style input and hdvt never reports the speed it wanted, so
+ * the only honest scale is full authority. Override per link for a gentler one —
+ * the portal already caps its own stick at 1.5 m/s.
+ */
+export const STICK_FULL_SCALE = { xy: 3.5, z: 600, pitch: 540 };
+
+/** A command in the portal's units: m/s forward, m/s left, deg/s CCW, deg/s up. */
+export interface MotionVector {
+  vx?: number;
+  vy?: number;
+  wz?: number;
+  pitch?: number;
+}
+
+/**
+ * Command vector → stick offsets, on the verified channel map. Note the yaw sign
+ * flip: 3f/21 z is CCW-positive, ch6 is clockwise-positive.
+ */
+export function sticksFromVector(
+  v: MotionVector,
+  scale: { xy?: number; z?: number; pitch?: number } = STICK_FULL_SCALE,
+): StickChannels {
+  const xy = scale.xy ?? STICK_FULL_SCALE.xy;
+  const z = scale.z ?? STICK_FULL_SCALE.z;
+  const pitch = scale.pitch ?? STICK_FULL_SCALE.pitch;
+  const ch: StickChannels = {};
+  const put = (k: number, ratio: number) => {
+    const off = Math.round(ratio * STICK_TRAVEL);
+    if (off) ch[k] = off;
+  };
+  put(1, (v.vx ?? 0) / xy);
+  put(0, (v.vy ?? 0) / xy);
+  put(6, -(v.wz ?? 0) / z);
+  put(4, (v.pitch ?? 0) / pitch);
+  return ch;
+}
+
+/** True when two channel sets encode the same motion (0 and absent are equal). */
+export function sticksEqual(a: StickChannels, b: StickChannels): boolean {
+  for (let k = 0; k < STICK_CHANNELS; k++) if ((a[k] ?? 0) !== (b[k] ?? 0)) return false;
+  return true;
+}
+
+/**
  * The slide-window session state: our counters, the robot's channel slots, and
  * the stream counter we must ack. Pure — hand it packets, ask it for bytes to
- * send. `SwV2MediaLink` in the gateway is one carrier for it.
+ * send. `SwV2Link` in the gateway is one carrier for it.
  */
 export class SwV2Session {
   readonly linkId: number;
@@ -561,6 +742,28 @@ export class SwV2Session {
       return pkt;
     }
     return buildControl(0, this.ackChannels(linkId), frame, SWV2_TYPE.P2R_CONTROL, linkId);
+  }
+
+  /**
+   * One stick sample on the wire: `00/01` in a type-4 packet, the same shape the
+   * official app sends — header seq_field 0, the channel slots as `ackChannels`
+   * puts them, so this packet IS an ack. A driver that streams it at 50 Hz never
+   * has to send a separate ack, and the window never stalls.
+   *
+   * `mask` defaults to `STICK_MASK_ALL`: the mask is the actuation gate, and
+   * holding both sticks engaged is the only setting that can never gate a channel
+   * off (see the §1.9 gate table).
+   */
+  stickPacket(channels: StickChannels, opts: { mask?: number; receiver?: number } = {}): Uint8Array {
+    const pkt = this.request(0x00, 0x01, stickPack(channels, opts.mask ?? STICK_MASK_ALL),
+      { receiver: opts.receiver ?? 0x09 });
+    // It went out carrying `ackChannels`, so the robot credits it: this send IS an
+    // ack. Counting it keeps the credit guard from paying twice — at 50 Hz of
+    // stick frames the timer acks are redundant, which is why the app's own
+    // driving session needed no separate ack cadence at all.
+    this.stats.acks++;
+    this.stats.sinceAck = 0;
+    return pkt;
   }
 
   /** Credit we still hold before the robot must stop, in type-2 packets. */

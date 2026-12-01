@@ -10,6 +10,11 @@
  * a seq_field it actually sent — not a copy of its own channel slot 0, which is
  * the trap.
  *
+ * It also decodes the client's `00/01` stick frames and reports what they say, so
+ * the control path is testable end to end. What it does NOT model is hdvt's motion
+ * or its mask gate: the mock never moves, so a test asserts the bytes on the wire,
+ * not the behaviour — the gate itself is hardware-measured (NOTES/14 §1.9).
+ *
  * Run standalone: `node --experimental-strip-types src/mock-swv2.ts [port]`
  * then point the gateway at it: `node src/index.ts --robot 127.0.0.1 --swv2`
  */
@@ -20,9 +25,12 @@ import {
   SWV2_WINDOW,
   buildControl,
   buildStream,
+  decodeV2All,
   parsePacket,
   seqField,
+  stickUnpack,
   type Channel,
+  type StickFrame,
 } from '@rmw/core';
 
 /** A tiny but real Annex-B picture: SPS + PPS + three slices, ~1.2 kB. */
@@ -60,6 +68,18 @@ export class MockSwV2Robot {
   dropped = 0;
   /** every ack we saw: the stream counter it credited, and our highest sent one */
   ackSlots: { got: number; sentTo: number }[] = [];
+  /**
+   * What the client's `00/01` frames decode to. The mock does not model hdvt's
+   * motion — it models the wire. If these bytes decode as a stick frame with the
+   * mask engaged and the channels we asked for, a real robot would have driven,
+   * because that is the only thing the robot gets to read.
+   */
+  stickFrames = 0;
+  /** stick frames at mask 0: the app's at-rest frame, which a driver must keep sending */
+  atRestFrames = 0;
+  lastStick: StickFrame | null = null;
+  readonly stickSenders = new Set<number>();
+  readonly stickReceivers = new Set<number>();
   /** the robot's own control-channel slots, which a naive client copies verbatim */
   readonly robotChannels: Channel[] = [
     { tx: 0x1234, rx: 0x1234, nak: 0 },
@@ -99,6 +119,19 @@ export class MockSwV2Robot {
         }
         if (p.type === SWV2_TYPE.P2R_CONTROL) {
           this.acks++;
+          // A stick frame rides a type-4 packet too — that is the protocol, the
+          // actuation frame doubles as the ack — so read it here rather than
+          // treating every type-4 as a bare ack.
+          for (const f of decodeV2All(p.frames ?? new Uint8Array(0))) {
+            if (f.cmdSet !== 0x00 || f.cmdId !== 0x01) continue;
+            const st = stickUnpack(f.payload);
+            if (!st) continue;
+            this.stickFrames++;
+            this.stickSenders.add(f.sender);
+            this.stickReceivers.add(f.receiver);
+            this.lastStick = st;
+            if (st.mask === 0) this.atRestFrames++;
+          }
           const field = p.channels?.[0]?.tx ?? -1;
           // Read the ack in our own counter space: the nearest value to our last
           // ack whose 13-bit field matches, which is how the robot must do it.

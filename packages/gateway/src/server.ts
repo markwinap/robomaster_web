@@ -12,16 +12,15 @@ import path from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
 import { audBoundary, ParameterSetTracker } from '@rmw/core';
 import { RobotLink, type RobotLinkOptions } from './robot.ts';
-import { SwV2MediaLink, type SwV2Options } from './swv2.ts';
+import { SwV2Link, type SwV2Options } from './swv2.ts';
 import { SEED_ANNEXB, SEED_TAIL } from './seed.ts';
 
 export interface GatewayOptions extends RobotLinkOptions {
   wsPort: number;
   webDist?: string; // directory of built static assets, served at /
   /**
-   * The UDP 10607 `sw_v2_proto` carrier: camera + telemetry on firmware that
-   * binds no SDK port. It is a media carrier only — actuation stays on the
-   * RobotLink transport — so both run at once. When enabled, RobotLink's TCP
+   * The UDP 10607 `sw_v2_proto` carrier: camera + telemetry + the app's own stick
+   * control on firmware that binds no SDK port. When enabled, RobotLink's TCP
    * 40921 media path must stay off (`noMedia`) or tag 0x00 gets two sources.
    */
   swV2?: Omit<SwV2Options, 'robotIp'> & { enable: boolean };
@@ -37,9 +36,13 @@ const MIME: Record<string, string> = {
 
 export function startGateway(opts: GatewayOptions) {
   const link = new RobotLink(opts);
-  // The 10607 carrier, when asked for. Two links, one wire protocol: RobotLink
-  // owns actuation + DUML telemetry, SwV2MediaLink owns video (+ 40/48 pushes).
-  const media = opts.swV2?.enable ? new SwV2MediaLink({ ...opts.swV2, robotIp: opts.robotIp }) : null;
+  // The 10607 carrier, when asked for. Two links, one portal: RobotLink owns the
+  // documented SDK commands + DUML telemetry, SwV2Link owns video, 40/48 pushes
+  // and the app's own stick control. Which one a drive command reaches is decided
+  // per command by `actuator()` below.
+  const media = opts.swV2?.enable
+    ? new SwV2Link({ driveDeadzone: opts.driveDeadzone, ...opts.swV2, robotIp: opts.robotIp })
+    : null;
 
   // ---------------------------------------------------------- static -------
   const server = http.createServer((req, res) => {
@@ -194,7 +197,7 @@ export function startGateway(opts: GatewayOptions) {
     for (const ws of clients)
       if (!telemetryOff.has(ws) && ws.readyState === WebSocket.OPEN) ws.send(s);
   });
-  link.on('state', (s) => broadcastJson({ t: 'state', ...s }));
+  link.on('state', (s) => { broadcastJson({ t: 'state', ...s }); publishActuation(); });
   link.on('log', (l) => {
     broadcastJson({ t: 'log', ...l });
     // the gateway runs in a terminal: a serial link's diagnostics (stty, stream
@@ -223,6 +226,7 @@ export function startGateway(opts: GatewayOptions) {
       if (s.video && !mediaVideo) reseedAll();
       mediaVideo = s.video;
       broadcastJson({ t: 'state', ...s });
+      publishActuation();
     });
     media.on('log', (l) => {
       broadcastJson({ t: 'log', ...l });
@@ -239,7 +243,11 @@ export function startGateway(opts: GatewayOptions) {
 
   wss.on('connection', (ws) => {
     clients.add(ws);
-    sendJson(ws, { t: 'hello', robot: { ip: opts.robotIp, connection: opts.connection } });
+    sendJson(ws, { t: 'hello', robot: { ip: opts.robotIp, connection: opts.connection },
+      // which transport a drive command lands on right now: 'sdk' (3f/21), 'swv2'
+      // (the app's 00/01 stick frame on 10607) or 'none'. It is the starting view;
+      // every later change arrives as its own `actuation` message.
+      actuation: actuator() });
     sendJson(ws, { t: 'state', ...link.state });
     // A browser that joins a stream already running would otherwise never see an
     // entry point, so it is seeded straight away — and marked as holding one, so
@@ -264,14 +272,79 @@ export function startGateway(opts: GatewayOptions) {
   const result = (ws: WebSocket, ok: boolean, msg?: string) =>
     sendJson(ws, { t: 'result', ok, ...(msg ? { msg } : {}) });
 
+  /**
+   * Which transport a chassis or gimbal command goes to, decided per command.
+   *
+   * The SDK session wins whenever it is up: `3f/21` and `04/0c` are the documented
+   * commands and their units are exact. When it is not — which is every recent
+   * firmware, since none of them binds UDP 20020/30030 — the app's own `00/01`
+   * stick frame on 10607 is the only thing that moves the robot with nothing
+   * installed on it, so the command lands there instead.
+   *
+   * Not a one-time choice: the SDK session comes and goes with retries, and a
+   * stick stream that has not opened yet cannot be driven.
+   */
+  const actuator = (): 'sdk' | 'swv2' | 'none' => {
+    if (link.state.connected) return 'sdk';
+    if (media?.state.control) return 'swv2';
+    return 'none';
+  };
+  // Edge-triggered, like the warning below: the portal's `robot` pill is the SDK
+  // session, and on current firmware that session can never exist — so the pill
+  // that tells a driver whether the drive keys do anything has to be this one.
+  let actuationLast = actuator();
+  const publishActuation = (): void => {
+    const now = actuator();
+    if (now === actuationLast) return;
+    actuationLast = now;
+    // a second outage deserves a second warning, so the one-shot is re-armed
+    // whenever the path comes back
+    if (now !== 'none') actuationWarned = false;
+    broadcastJson({ t: 'actuation', via: now });
+  };
+  /** edge-triggered: drive commands arrive at 20 Hz, a warning must not */
+  let actuationWarned = false;
+  const noActuation = () => {
+    if (actuationWarned) return;
+    actuationWarned = true;
+    broadcastJson({
+      t: 'log', level: 'warn', ts: Date.now(),
+      msg: 'no actuation path: the SDK session is down and the sw_v2 stick stream is not open — '
+        + 'commands are dropped. Check --swv2 and that the robot answers manage on UDP 10607.',
+    });
+  };
+
   function handle(m: Record<string, unknown>, ws: WebSocket): void {
     const num = (k: string, d = 0) => (typeof m[k] === 'number' && Number.isFinite(m[k]) ? (m[k] as number) : d);
     try {
       switch (m.c) {
-        case 'drive': link.drive(num('x'), num('y'), num('z')); break;
+        case 'drive': {
+          const where = actuator();
+          if (where === 'swv2') media!.drive(num('x'), num('y'), num('z'));
+          else if (where === 'sdk') link.drive(num('x'), num('y'), num('z'));
+          else noActuation();
+          break;
+        }
         case 'wheels': link.driveWheels(num('w1'), num('w2'), num('w3'), num('w4')); break;
-        case 'stop': link.stopAll(); break;
-        case 'gimbal_speed': link.gimbalSpeed(num('yaw'), num('roll'), num('pitch')); break;
+        case 'stop':
+          // Both paths, regardless of which one last drove: a latched 3f/21 left on
+          // a session that has since dropped is exactly the thing that must be
+          // zeroed, and the stick stream needs its at-rest frame sent explicitly.
+          media?.stopAll();
+          try { link.stopAll(); } catch { /* no SDK session — nothing latched there */ }
+          break;
+        case 'gimbal_speed': {
+          // The stick frame has one gimbal axis: ch4 pitch. There is no yaw or roll
+          // channel, because the app turns the head by rotating the chassis — that
+          // is drive()'s z. So yaw here is deliberately dropped, not approximated:
+          // folding it into chassis yaw would move the robot when the user asked
+          // for a head turn.
+          const where = actuator();
+          if (where === 'swv2') media!.gimbalSpeed(num('pitch'));
+          else if (where === 'sdk') link.gimbalSpeed(num('yaw'), num('roll'), num('pitch'));
+          else noActuation();
+          break;
+        }
         case 'gimbal_goto':
           void link.gimbalGoto({
             yaw: m.yaw as number | undefined, roll: m.roll as number | undefined,

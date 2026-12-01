@@ -102,20 +102,25 @@ have root SSH, the repo also ships an on-device bridge:
 > ports at all — it rides UDP **10607**, DJI's `sw_v2_proto` slide-window
 > transport (`NOTES/14` §1.3 of the research repo, with a working client in
 > `tools/sw_v2_client.py`). That channel is real, keyless and open to any host
-> that sends its manage request, but it only serves the app's own traffic:
-> `00/01` version polls, `00/3f` + `40/*` buffer/config, and pushes of `00/02`,
-> `00/07`, `00/3f` and `40/48`. A `0x3f` RM command sent there is accepted by the
-> transport and never answered — checked against receivers `0x09`, `0x01`,
-> `0x28`, `0xa9`, `0x07` and `0x03`. So 10607 is a read-only observation path,
-> not a control door, and it does not remove the need for the bridge or the
-> cable. It does, however, carry the camera — see below.
+> that sends its manage request, and it is where the app's own control lives:
+> `00/01` is not a version poll, it is the **stick frame**, and sending it moves
+> the robot — `NOTES/14` §1.9 of the research repo has the frame, the
+> engaged-stick gate and the channel map. A `0x3f` RM command sent there is
+> still dead:
+> accepted by the transport and never answered — checked against receivers
+> `0x09`, `0x01`, `0x28`, `0xa9`, `0x07` and `0x03`. So the documented SDK
+> commands still need the bridge or the cable, but the app's frame does not, and
+> that makes 10607 the only wireless, keyless, nothing-installed control path on
+> current firmware. It carries the camera too — see below.
 
-### Camera on firmware with no media service: `--swv2`
+### Camera and control on firmware with no media service: `--swv2`
 
 That same UDP **10607** answers a bare `sw_v2_proto` manage request with the
 camera: **1280x720 25 fps plaintext H.264** (Main@L4.1) plus `40/48` telemetry
 pushes, with no key, no app connected, nothing installed on the robot and no
-root. The gateway takes it beside whatever control transport you are on:
+root. And the same session carries the app's `00/01` stick frame, so on firmware
+where the SDK binds nothing, it is also how the robot is driven. The gateway
+takes it beside whatever control transport you are on:
 
 ```sh
 npm run start -- --robot 192.168.1.172 --conn sta --bridge --swv2
@@ -123,10 +128,32 @@ npm run start -- --robot 192.168.1.172 --conn sta --bridge --swv2
 
 | flag | meaning |
 |---|---|
-| `--swv2` | take video + `40/48` telemetry from UDP 10607 |
+| `--swv2` | take video + `40/48` telemetry from UDP 10607, and drive the robot there when no SDK session is up |
 | `--swv2-ack <hz>` | ack rate, 2–20, default 10 — **this is the bandwidth throttle**: 1 Hz ≈ 1.0 Mbit/s, 10 Hz ≈ 2.0 Mbit/s, both at 25 fps |
 | `--swv2-arm` | also open the app's second link (`0x71ec`) and arm the media host, which returns the `c0/00` camera capability report (model `W0607_1860AC01`); not needed for video |
 | `--swv2-frames` | relay the raw DUML v2 frames to the browser for debugging |
+| `--no-swv2-drive` | keep the stick stream off: camera only, actuation left to the SDK path |
+| `--swv2-stick-hz <hz>` | stick frame rate while driving, default 50 — the app's own rate. `dji_hdvt_uav` holds an expiring stick state, so a slow send reads as neutral |
+| `--swv2-stick-scale <m/s>` | what full stick travel stands for. Default 3.5 m/s (the SDK maximum), **not a measured calibration** — lower it until the robot's top speed matches what you want |
+| `--swv2-stick-scale-z <deg/s>` | same for chassis yaw, default 600 |
+
+The control path is the app's frame, not a re-interpretation of it: `00/01` to
+`dji_hdvt_uav` (`0x09`) with both sticks engaged (byte-1 bits 8–9 = 3, the gate
+that decides which channel group hdvt reads — send 3 and no client has to track
+which stick the user holds), 11-bit channels at ±660 counts around centre 1024.
+Measured on hardware: ch1 forward, ch0 strafe left, ch6 yaw clockwise, ch4 gimbal
+pitch up. There is **no gimbal-yaw channel** — the app turns the head by rotating
+the chassis, so a `gimbal_speed` yaw command has no counterpart here and is
+dropped. One session does all three jobs: the stick frames are type-4 packets, so
+they double as the flow-control acks that keep the video window sliding, and
+driving never starves the camera. `stop()` sends an explicit at-rest frame rather
+than relying on silence, because nothing on this transport says what hdvt does
+with a stick state it stops receiving.
+
+Routing is per command, not per session: a `drive` uses the SDK `3f/21` when an
+SDK session is up and the stick frame when it is not, and `stop` clears both. The
+`hello` frame tells the browser which carrier is live (`actuation: sdk | swv2 |
+none`).
 
 `--swv2` implies `--no-media` (one source for the browser's video tag) and pairs
 with `--serial`, which is the configuration current firmware actually wants:
@@ -151,7 +178,19 @@ second consumes the WebSocket exactly like the portal does:
 ```sh
 npm run live:swv2 -- 192.168.1.172 20 10 /tmp/live.h264
 npm run live:ws   -- ws://127.0.0.1:8080/ws 15
+npm run live:stick -- 192.168.1.172 --hold 4 --settle 4
 ```
+
+`live:stick` is the same probe in drive mode: it runs the stick stream against
+hardware one axis at a time, with a settle gap between phases so the motion can
+be attributed to one channel, and travel held to ~0.6 of full scale — full ±660
+counts is unwalkable and too fast to judge by eye. Every phase prints its payload
+hex, which is the same string the research repo's `sw_v2_client.py --drive`
+prints, so the two can be compared byte for byte. Judge the result by what the
+robot does *during* the announced phase and nothing afterwards: rotation
+telemetry keeps drifting for seconds after a stop, so a peak over a whole run
+says nothing. That run is also how the stick scale gets calibrated — the default
+is full authority, not a measurement.
 
 Actuation is checked the same way, and the probe reads the robot's telemetry back
 instead of trusting acks — `3f/21` is never ACKed at all. It refuses to run
@@ -219,6 +258,14 @@ A hidden tab is not a controller: while the page is in the background the portal
 stops the robot, refuses keyboard and gamepad input, and shows an *input paused*
 pill. It resumes when the tab comes back to the foreground.
 
+The top bar also carries a **`drive · sdk` / `drive · 10607` / `no control path`**
+pill: which transport a command will ride. The `robot` pill is the SDK session,
+and on current firmware that session can never come up, so the actuation pill is
+the one that says whether the keys do anything. On the 10607 path there is no
+gimbal-yaw channel — the app turns the head by rotating the chassis — so turret
+yaw (arrow left/right, gamepad right stick x) is dropped rather than folded into
+chassis yaw; drive, chassis rotation and gimbal pitch all work.
+
 Panels: robot mode (free / gimbal-lead / chassis-lead), gimbal goto & suspend,
 shooter (gel/IR, ×1–15), gun LED, all six chassis LED components (on/pulse/
 flash/breath/scroll), photo, video resolution (720p/540p/360p), audio, and a
@@ -275,10 +322,11 @@ packages/gateway   Node: RobotLink session state machine (3f/d4 → bind → 48/
                    node pin → 1 Hz heartbeat → 3f/d1 SDK mode → 48/03 subs),
                    over a Transport seam — UdpTransport (network SDK) or
                    SerialTransport (USB gadget, stty raw 8N1 + fs reads, no
-                   native dependency). SwV2MediaLink: the 10607 camera +
-                   telemetry carrier, with the ack window that keeps it flowing.
-                   Velocity failsafe, video/audio arm-and-connect with re-arm,
-                   WS bridge + static hosting. Plus both mock robots.
+                   native dependency). SwV2Link: the 10607 camera +
+                   telemetry + app stick-frame carrier, with the ack window that
+                   keeps it flowing and the 50 Hz stick stream that drives the
+                   robot. Velocity failsafe, video/audio arm-and-connect with
+                   re-arm, WS bridge + static hosting. Plus both mock robots.
 packages/web       Vite + vanilla TS portal. WebCodecs pipeline, Web Audio,
                    keyboard/gamepad/pointer input, HUD.
 ```
@@ -345,7 +393,7 @@ packages/web       Vite + vanilla TS portal. WebCodecs pipeline, Web Audio,
   never answers, and the stream carries occasional plain-ASCII status text the
   deframer reports as `UNSYNCED` — that is not corruption
 
-And for the 10607 `sw_v2_proto` media carrier:
+And for the 10607 `sw_v2_proto` media and control carrier:
 
 - **flow control is a 99-packet stop-and-wait window**: the robot sends 99
   type-2 packets and goes silent. Our type-4 ack's **channel slot 0** must carry
@@ -404,6 +452,37 @@ And for the 10607 `sw_v2_proto` media carrier:
   over a live 2.0 Mbit/s session: no gaps, so a `decoder:` warning in the portal
   is backpressure or a bad description, not the WiFi
 
+And for control on that same carrier:
+
+- **`00/01` is the actuation frame, not a version poll.** The all-centre stick
+  set is what an idle app sends, which is why it looked like a poll. Payload is a
+  12-byte little-endian bitfield: `0x0004 | (mask & 3) << 8`, channel *k* at bit
+  `16 + 11k` (11 bits, centre 1024), bit 93 valid, bits 94–95 zero. The codec
+  round-trips 6 131 of 6 131 `00/01` frames captured from the official app
+- **byte-1 bits 8–9 are the actuation gate**, not a status field: they select
+  which channel group `dji_hdvt_uav` reads. Six forced-mask runs on telemetry
+  spread settled it — ch1 with mask 0 dead, ch1 with mask 2 dead, ch6 with mask 1
+  dead, mask 3 drives everything. The gateway always sends 3, so no client has to
+  track which stick the app is holding
+- **the channel map is measured, not inferred**: ch1 forward, ch0 strafe left,
+  ch6 yaw clockwise-from-above (the sign of `3f/21`/`21` z negated), ch4 gimbal
+  pitch up. ch2/ch3/ch5 are never deflected by the app and stay undecoded. There
+  is no gimbal-yaw channel at all
+- **stick frames are type-4 packets, so they are also the acks.** One session
+  carries control, telemetry and video; the 50 Hz stream pays for the 99-packet
+  window and the timer acks become redundant. `SwV2Session.stickPacket()` counts
+  itself as an ack for exactly that reason — a client that did not would
+  over-send against its own credit guard. The flip side is bandwidth: the ack
+  rate is the encoder's throttle, so driving raises the video bitrate. The
+  gateway keeps its timer acks anyway, so `--swv2-ack` stays meaningful, and the
+  effective cadence while driving is `ackHz + stickHz`
+- **the stick state expires**, so ~50 Hz while driving and ~11 Hz at rest, and
+  `stop()` sends an explicit at-rest frame instead of trusting silence
+- **the codec clamps, the research tool wraps.** Offsets beyond ±660 are clamped
+  here; `sw_v2_client.py` wraps them into the 11-bit field instead. The golden
+  vectors deliberately contain only in-travel cases and the divergence is pinned
+  in a test that quotes the tool's wrapped bytes
+
 ## Status
 
 Works end-to-end against the mock robot (`npm test`) **and against a real S1**
@@ -426,7 +505,7 @@ from `--swv2`.
 The 10607 camera path is hardware-verified with the reference client in the
 research repo (four 20 s sessions, 566 decoded frames, flow control measured
 packet by packet) and pinned byte-for-byte here: a 28 kB video window cut from a
-live session replays through `SwV2MediaLink` into `AnnexBParser` in the test
+live session replays through `SwV2Link` into `AnnexBParser` in the test
 suite, against a mock that enforces the same 99-packet window the robot does.
 The gateway's own carrier has since run on that robot: 3 804 stream packets /
 5.1 MB in 20 s (~2.0 Mbit/s at 10 acks/s), and the recorded Annex-B decodes to
@@ -451,3 +530,15 @@ times in three seconds, and the gateway zeroes latched velocities on its own way
 out. That last one was measured necessary rather than assumed: SIGKILLing the
 gateway mid-command left the robot turning — `esc.rpm` ≈ −35 on all four wheels —
 when a fresh session opened 13 s later.
+
+The same 10607 session now carries control as well: the app's own `00/01` stick
+frame, so on firmware that binds no SDK port the gateway drives the robot
+wirelessly with nothing installed on it. The frame is hardware-verified — the
+research repo's client moved the robot with it (ch1/ch0/ch6/ch4, settled by six
+forced-mask runs on telemetry spread) and the codec here reproduces its bytes on
+64 golden vectors — and the gateway's routing is mock-verified end to end: a
+portal `drive` with no SDK session up lands as a 50 Hz stick stream, the
+deadzone floors drift-sized vectors back to the at-rest frame, and `stop`
+centres it. What has not been re-run since the port is the live drive from the
+gateway itself: `npm run live:stick -- <robot ip>` on a powered robot, which is
+also the run that turns the default stick scale into a measurement.

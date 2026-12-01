@@ -1,27 +1,116 @@
 /**
- * Hardware check: drive SwV2MediaLink on its own and record the Annex-B it
- * reassembles, so a live 10607 session can be inspected without a browser.
- * Decode the result with the research repo's `tools/sw_v2_client.py --analyze`.
+ * Hardware check: drive SwV2Link on its own, without a browser or a portal.
  *
  *   node tools/live-swv2.ts 192.168.1.172 [seconds] [ackHz] [out.h264]
+ *                                   record the Annex-B it reassembles; decode the
+ *                                   result with the research repo's
+ *                                   `tools/sw_v2_client.py --analyze`
+ *   node tools/live-swv2.ts 192.168.1.172 --drive [--hold 4] [--settle 4]
+ *                                   drive the app's own 00/01 stick frame through
+ *                                   one axis per phase and print what went out
+ *
+ * The drive run is a calibration, not a demo, so it follows the rules the research
+ * repo measured with (NOTES/14 §1.9): one axis at a time, a settle gap between
+ * phases so the motion can be attributed to one channel, and travel held to ~0.6
+ * of full scale (≈ ±400 of ±660). Full travel is unwalkable and too fast to judge
+ * by eye. Every phase prints its payload hex, which is the same string
+ * `sw_v2_client.py --drive` prints, so the two can be compared byte for byte.
+ *
+ * Judge the result by what the robot does during the announced phase and nothing
+ * afterwards — rotation telemetry keeps drifting for seconds after a stop, so
+ * peak values across a whole run say nothing.
  */
 import { createWriteStream } from 'node:fs';
-import { SwV2MediaLink } from '../src/swv2.ts';
+import { STICK_TRAVEL, stickPack, sticksFromVector, type MotionVector } from '@rmw/core';
+import { SwV2Link } from '../src/swv2.ts';
 
-const ip = process.argv[2] ?? '192.168.1.172';
-const secs = Number(process.argv[3] ?? 20);
-const ackHz = Number(process.argv[4] ?? 10);
-const out = process.argv[5] ?? '/tmp/live.h264';
+const argv = process.argv.slice(2);
+/** flags that take no value, so the next word stays positional */
+const BOOL_FLAGS = new Set(['--drive']);
+const positional: string[] = [];
+const given = new Map<string, string>();
+for (let i = 0; i < argv.length; i++) {
+  const a = argv[i]!;
+  if (BOOL_FLAGS.has(a)) continue;
+  if (a.startsWith('--')) {
+    const next = argv[i + 1];
+    given.set(a.slice(2), next && !next.startsWith('--') ? (i++, next) : '');
+    continue;
+  }
+  positional.push(a);
+}
+const flag = (name: string) => argv.includes(`--${name}`);
+const opt = (name: string, dflt: string) => given.get(name) || dflt;
 
-const link = new SwV2MediaLink({ robotIp: ip, ackHz });
+const ip = positional[0] ?? '192.168.1.172';
+const secs = Number(positional[1] ?? 20);
+const ackHz = Number(positional[2] ?? 10);
+const out = positional[3] ?? '/tmp/live.h264';
+
+/**
+ * What full stick travel stands for. Defaults are the SDK command maxima = full
+ * authority; the phases below are fractions of it, so lowering this lowers
+ * everything. It is also passed to the link, so the payloads printed here are the
+ * payloads the link sends.
+ */
+const SCALE = {
+  xy: Number(opt('scale-xy', '3.5')),
+  z: Number(opt('scale-z', '600')),
+  pitch: Number(opt('scale-pitch', '540')),
+};
+const HOLD = Number(opt('hold', '4'));
+const SETTLE = Number(opt('settle', '4'));
+/** 0.6 of full travel = ±396 of ±660: fast enough to see, slow enough to judge. */
+const TRAVEL = Number(opt('travel', '0.6'));
+
+const link = new SwV2Link({ robotIp: ip, ackHz, stickScale: SCALE });
+link.on('log', (e: { level: string; msg: string }) => console.log(`[${e.level}]`, e.msg));
+link.on('state', (s: unknown) => console.log('[state]', JSON.stringify(s)));
+
+if (flag('drive')) {
+  // One axis per phase, neutral in between. Order matters: the yaw pair is last of
+  // the chassis set because a rotation leaves the robot pointing somewhere new and
+  // every later phase is then judged from a new heading.
+  const phases: [string, MotionVector][] = [
+    ['forward', { vx: TRAVEL * SCALE.xy }],
+    ['reverse', { vx: -TRAVEL * SCALE.xy }],
+    ['strafe left', { vy: TRAVEL * SCALE.xy }],
+    ['strafe right', { vy: -TRAVEL * SCALE.xy }],
+    ['yaw cw', { wz: -TRAVEL * SCALE.z }],
+    ['yaw ccw', { wz: TRAVEL * SCALE.z }],
+    ['pitch up', { pitch: TRAVEL * SCALE.pitch }],
+    ['pitch down', { pitch: -TRAVEL * SCALE.pitch }],
+  ];
+  await link.start();
+  console.log(`session open on ${ip}:10607 — ${phases.length} phases, ${HOLD}s hold, ${SETTLE}s settle`);
+  console.log(`travel ${TRAVEL} of full scale = ±${Math.round(TRAVEL * STICK_TRAVEL)} counts, `
+    + `scale ${SCALE.xy} m/s / ${SCALE.z} deg/s / ${SCALE.pitch} deg/s`);
+  let i = 0;
+  for (const [label, v] of phases) {
+    const ch = sticksFromVector(v, SCALE);
+    process.stdout.write('\x07'); // bell: the phase boundary should be obvious without watching the terminal
+    console.log(`>>> ${++i}/${phases.length}  ${label.padEnd(12)} ${HOLD}s   `
+      + `ch ${Object.entries(ch).map(([k, n]) => `${k}=${n}`).join(' ') || 'centred'}   `
+      + `[${Buffer.from(stickPack(ch, 3)).toString('hex')}]`);
+    link.drive(v.vx ?? 0, v.vy ?? 0, v.wz ?? 0);
+    link.gimbalSpeed(v.pitch ?? 0);
+    await new Promise((r) => setTimeout(r, HOLD * 1000));
+    link.stopAll();
+    await new Promise((r) => setTimeout(r, SETTLE * 1000));
+  }
+  const s = link.stats;
+  link.stop();
+  console.log(`done: ${s.sticks} stick frames sent, ${s.acks} acks, ${s.rxStream} stream packets, `
+    + `${s.videoBytes}B video — the robot should be standing still and level`);
+  process.exit(0);
+}
+
 const sink = createWriteStream(out);
 let bytes = 0;
 link.on('video', (b: Buffer) => {
   bytes += b.length;
   sink.write(b);
 });
-link.on('log', (e: { level: string; msg: string }) => console.log(`[${e.level}]`, e.msg));
-link.on('state', (s: unknown) => console.log('[state]', JSON.stringify(s)));
 link.on('duml', (f: unknown) => console.log('[duml]', JSON.stringify(f).slice(0, 160)));
 await link.start();
 await new Promise((r) => setTimeout(r, secs * 1000));
@@ -30,5 +119,5 @@ link.stop();
 sink.end();
 console.log(
   `rx ${s.rx} stream ${s.rxStream} video ${s.videoBytes}B (wrote ${bytes}B) ` +
-    `acks ${s.acks} credit ${s.credit}`,
+    `acks ${s.acks} sticks ${s.sticks} credit ${s.credit}`,
 );
