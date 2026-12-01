@@ -543,7 +543,10 @@ export const STICK_MASK_ALL = 3;
 /** The command this payload rides: SPECIAL / RM_CONTROL. */
 export const STICK_CMD_SET = 0x01;
 export const STICK_CMD_ID = 0x04;
-/** Send rates the app itself uses for this frame. */
+/** Send rates the app itself uses for this frame. Measured off two captures by
+ *  the mask byte: 48.4 Hz with a stick engaged, 12.1 Hz at mask 0 (NOTES/14 §1.9,
+ *  NOTES/18 §3). 50/11 are within a couple of Hz of that and are what has been
+ *  driven on hardware, so they stay. */
 export const STICK_HZ_ACTIVE = 50;
 export const STICK_HZ_IDLE = 11;
 
