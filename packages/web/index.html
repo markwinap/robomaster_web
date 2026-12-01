@@ -44,12 +44,40 @@
     </section>
 
     <aside id="controls">
+      <div class="panel" id="movement-panel">
+        <h2>Movement <span class="sub">speeds · saved per browser</span></h2>
+        <label>drive speed <input id="speed-limit" type="range" min="0.3" max="3.5" step="0.1" value="1.5" /> m/s</label>
+        <label>turn rate <input id="turn-rate" type="range" min="30" max="180" step="5" value="90" /> °/s full stick / Q-E</label>
+        <label>turret speed <input id="gimbal-speed" type="range" min="20" max="540" step="10" value="120" /> °/s (wire max 540)</label>
+        <label>boost <input id="boost-factor" type="range" min="1" max="3" step="0.25" value="2" /> × while Shift / boost on</label>
+        <label>min turn <input id="min-wz" type="range" min="0" max="10" step="0.5" value="2" /> °/s floor</label>
+        <div class="readout" id="stick-mode-readout">right stick: chassis turn — T or a mapped button swaps it to turret</div>
+      </div>
+
       <div class="panel" id="drive-panel">
         <h2>Drive <span class="sub">WASD move · Q/E rotate · Shift boost</span></h2>
         <div class="readout" id="drive-readout">0.00 · 0.00 m/s · 0 °/s</div>
-        <label>speed limit <input id="speed-limit" type="range" min="0.3" max="3.5" step="0.1" value="1.5" /></label>
         <div class="btn-row">
           <button data-act="stop" class="danger">stop</button>
+        </div>
+      </div>
+
+      <div class="panel" id="pad-panel">
+        <h2>Gamepad <span class="sub">drift calibration</span></h2>
+        <div class="readout" id="pad-readout">no pad</div>
+        <div class="readout" id="pad-calib-readout">no calibration stored — fixed 0.12 deadzone</div>
+        <div class="btn-row">
+          <button id="pad-calibrate">calibrate — 5 s, sticks at rest</button>
+          <button id="pad-calib-clear">clear</button>
+        </div>
+        <label>deadzone <input id="pad-deadzone" type="range" min="0.05" max="0.5" step="0.01" value="0.12" /></label>
+      </div>
+
+      <div class="panel" id="padmap-panel">
+        <h2>Pad buttons <span class="sub">remap · saved per browser</span></h2>
+        <div id="pad-map"></div>
+        <div class="btn-row">
+          <button id="pad-map-reset">reset defaults</button>
         </div>
       </div>
 
@@ -101,6 +129,12 @@
         <h2>Sensors</h2>
         <div class="readout" id="tof-readout">TOF —</div>
         <div class="readout" id="attitude-readout">attitude —</div>
+      </div>
+
+      <div class="panel" id="layout-panel">
+        <h2>Layout <span class="sub">show / hide panels</span></h2>
+        <div id="layout-toggles"></div>
+        <label class="check"><input id="telemetry-toggle" type="checkbox" checked /> telemetry stream</label>
       </div>
 
       <div class="panel" id="log-panel">

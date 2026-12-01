@@ -78,6 +78,13 @@ export function startGateway(opts: GatewayOptions) {
   // ------------------------------------------------------------ websocket --
   const wss = new WebSocketServer({ server, path: '/ws' });
   const clients = new Set<WebSocket>();
+  /**
+   * Clients that asked the telemetry stream off ({"c":"telemetry","on":false}).
+   * The robot-side subscriptions stay — the gateway needs the state for its own
+   * bookkeeping and the state messages — but the ~10 Hz fan-out to a browser
+   * that is not watching it stops at the wire.
+   */
+  const telemetryOff = new Set<WebSocket>();
 
   const sendJson = (ws: WebSocket, o: unknown) => {
     if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(o));
@@ -182,7 +189,11 @@ export function startGateway(opts: GatewayOptions) {
     broadcastBinary(0x00, data);
   };
 
-  link.on('telemetry', (t) => broadcastJson({ t: 'telemetry', ...t }));
+  link.on('telemetry', (t) => {
+    const s = JSON.stringify({ t: 'telemetry', ...t });
+    for (const ws of clients)
+      if (!telemetryOff.has(ws) && ws.readyState === WebSocket.OPEN) ws.send(s);
+  });
   link.on('state', (s) => broadcastJson({ t: 'state', ...s }));
   link.on('log', (l) => {
     broadcastJson({ t: 'log', ...l });
@@ -238,6 +249,7 @@ export function startGateway(opts: GatewayOptions) {
     ws.on('close', () => {
       clients.delete(ws);
       seeded.delete(ws);
+      telemetryOff.delete(ws);
       if (clients.size === 0) link.clientFailsafe();
     });
     ws.on('message', (raw: Buffer) => {
@@ -288,6 +300,12 @@ export function startGateway(opts: GatewayOptions) {
         case 'mode':
           void link.setRobotMode(num('mode') as 0 | 1 | 2).then(() => result(ws, true), (e) => result(ws, false, (e as Error).message));
           break;
+        case 'work_mode':
+          // 3f/19: 1 = sdk (what connect() arms), 0 = fpv. The drift probe and
+          // the idle-release workaround both need to move the chassis in and
+          // out of the mode that runs the FC's yaw loop.
+          void link.setWorkMode(num('mode') as 0 | 1 | 2 | 3).then(() => result(ws, true), (e) => result(ws, false, (e as Error).message));
+          break;
         case 'photo':
           void link.photo().then(() => result(ws, true), (e) => result(ws, false, (e as Error).message));
           break;
@@ -316,6 +334,12 @@ export function startGateway(opts: GatewayOptions) {
         case 'audio':
           if (m.on) link.startAudio(); else link.stopAudio();
           break;
+        case 'telemetry':
+          // per-client stream switch: off stops the ~10 Hz fan-out to this
+          // socket only; other clients and the gateway's own state keep flowing
+          if (m.on) telemetryOff.delete(ws); else telemetryOff.add(ws);
+          result(ws, true);
+          break;
         default: result(ws, false, `unknown command ${m.c}`);
       }
     } catch (e) {
@@ -326,7 +350,9 @@ export function startGateway(opts: GatewayOptions) {
   const resToNum = (r: unknown): 0 | 1 | 2 => (r === '360p' ? 1 : r === '540p' ? 2 : 0);
 
   server.listen(opts.wsPort, () => {
-    const target = opts.serialPath ? `serial ${opts.serialPath}` : `robot ${opts.robotIp}`;
+    const target = opts.serialPath ? `serial ${opts.serialPath}`
+      : opts.tcp ? (opts.tcp.listen ? `tcp listen :${opts.tcp.port}` : `tcp ${opts.tcp.host}:${opts.tcp.port}`)
+      : `robot ${opts.robotIp}`;
     console.log(`gateway listening on :${opts.wsPort} (ws path /ws), ${target}`);
   });
 
@@ -337,7 +363,7 @@ export function startGateway(opts: GatewayOptions) {
   // down: this firmware answers no ICMP at all, so ping proves nothing. The one
   // thing the robot advertises unprompted is its SN on UDP 40927.
   const hintIfSilent = (what: string) => {
-    if (opts.serialPath || hintedSilent || !/timeout|no manage ack/.test(what)) return;
+    if (opts.serialPath || opts.tcp || hintedSilent || !/timeout|no manage ack/.test(what)) return;
     hintedSilent = true;
     console.log(`hint: ${opts.robotIp} is silent, which does not mean it is off — this firmware answers no `
       + `ICMP, so ping proves nothing. Confirm it is up by its UDP 40927 SN broadcast `

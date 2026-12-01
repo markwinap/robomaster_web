@@ -13,6 +13,7 @@
     "live:swv2": "node tools/live-swv2.ts",
     "live:ws": "node tools/live-ws.ts",
     "live:actuate": "node tools/live-actuate.ts",
+    "drift": "node tools/drift-probe.ts",
     "wire:record": "node tools/ws-record.ts",
     "probe:portal": "node tools/video-portal-probe.ts",
     "test": "node --test"

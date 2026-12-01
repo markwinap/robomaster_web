@@ -22,6 +22,11 @@ export const TARGET_PACKID = host2byte(9, 0); // 0x09
  *  one client. */
 export const HOST_PACKID = host2byte(10, 0); // 0x0a
 
+/** The wireless DUML route occupies pc/3: host 1003 → packid 0x6a. VERIFIED on
+ *  fw 00.06.0521 — the bus router resolves 0x6a back to host 1003 and answers
+ *  frames sent from it on the patched TCP 22350 route (NOTES/16). */
+export const PC3_PACKID = host2byte(10, 3); // 0x6a
+
 export const PACKID = {
   camera: host2byte(1, 0), // 0x01
   chassis: host2byte(3, 6), // 0xc3

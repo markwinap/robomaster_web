@@ -6,6 +6,8 @@ import './styles.css';
 import { GatewayConn, type ServerMsg } from './conn.ts';
 import { VideoPipeline, AudioPipeline } from './video.ts';
 import { InputController } from './input.ts';
+import { calibratePad, clearPadCalib, describePadCalib, livePad, savePadCalib } from './padcal.ts';
+import { DEFAULT_PADMAP, PAD_ACTIONS, PAD_BUTTONS, savePadMap, type PadAction } from './padmap.ts';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const $btn = (id: string) => $<HTMLButtonElement>(id);
@@ -65,8 +67,23 @@ function renderHud(): void {
     `attitude yaw ${a.yaw.toFixed(1)}° pitch ${a.pitch.toFixed(1)}° roll ${a.roll.toFixed(1)}°`;
   const d = input.driveVector;
   $<HTMLDivElement>('drive-readout').textContent = `${d[0].toFixed(2)} · ${d[1].toFixed(2)} m/s · ${d[2].toFixed(0)} °/s`;
+  renderPadReadout();
 }
 setInterval(renderHud, 100);
+
+// A live view of the raw drive axes is how a drifting stick gets *seen* rather
+// than guessed at: with the pad at rest these numbers should all be 0.00.
+function renderPadReadout(): void {
+  const el = $<HTMLDivElement>('pad-readout');
+  const pad = livePad();
+  if (!pad) { el.textContent = 'no pad'; return; }
+  const cal = input.padCalib;
+  const at = (i: number) => {
+    const v = (pad.axes[i] ?? 0) - (cal?.offsets[i] ?? 0);
+    return v.toFixed(3);
+  };
+  el.textContent = `pad raw+offset  L ${at(1)} · ${at(0)}   R ${at(3)} (turn)   dz ${cal ? cal.deadzone.toFixed(2) : '0.12'}`;
+}
 
 let fpsMark = performance.now(), fpsFrames = 0;
 setInterval(() => {
@@ -102,6 +119,9 @@ function renderState(): void {
 conn.onOpen = () => {
   $<HTMLSpanElement>('gw-status').className = 'pill on';
   log('info', 'gateway connected');
+  // the gateway defaults every socket to telemetry-on; a saved "off" has to be
+  // re-asserted on every (re)connect, or the stream silently comes back
+  if (localStorage.getItem('rmw.telemetry.v1') === 'off') conn.send({ c: 'telemetry', on: false });
 };
 conn.onClose = () => {
   $<HTMLSpanElement>('gw-status').className = 'pill off';
@@ -150,18 +170,16 @@ $btn('audio-toggle').addEventListener('click', () => {
 });
 $btn('photo-btn').addEventListener('click', () => conn.send({ c: 'photo' }));
 
-$btn('suspend-toggle').addEventListener('click', (e) => {
-  const on = !$btn('suspend-toggle').classList.contains('active');
-  $btn('suspend-toggle').classList.toggle('active', on);
-  conn.send({ c: 'gimbal_suspend', on });
-  void e;
+$btn('suspend-toggle').addEventListener('click', () => {
+  input.toggleSuspend();
+  $btn('suspend-toggle').classList.toggle('active', input.gimbalSuspended);
 });
 
 document.querySelectorAll<HTMLButtonElement>('[data-act]').forEach((b) =>
   b.addEventListener('click', () => {
     const act = b.dataset['act'];
     if (act === 'stop') input.emergency();
-    else if (act === 'recenter') conn.send({ c: 'gimbal_recenter', speed: 120 });
+    else if (act === 'recenter') conn.send({ c: 'gimbal_recenter', speed: input.gimbalSpeed });
     else if (act === 'gun-led') {
       const c = hex($<HTMLInputElement>('gun-color').value);
       conn.send({ c: 'gun_led', r: c[0], g: c[1], b: c[2], effect: 1 });
@@ -178,7 +196,7 @@ document.querySelectorAll<HTMLButtonElement>('[data-act]').forEach((b) =>
 document.querySelectorAll<HTMLButtonElement>('[data-goto]').forEach((b) =>
   b.addEventListener('click', () => {
     const [yaw, pitch] = b.dataset['goto']!.split(',').map(Number);
-    conn.send({ c: 'gimbal_goto', yaw, pitch, speed: 120 });
+    conn.send({ c: 'gimbal_goto', yaw, pitch, speed: input.gimbalSpeed });
   }));
 
 $btn('fire-gel').addEventListener('click', () => input.fire('gel'));
@@ -187,8 +205,187 @@ $btn('fire-ir').addEventListener('click', () => input.fire('ir'));
 $<HTMLSelectElement>('mode-select').addEventListener('change', (e) =>
   conn.send({ c: 'mode', mode: Number((e.target as HTMLSelectElement).value) }));
 
-$<HTMLInputElement>('speed-limit').addEventListener('input', (e) =>
-  (input.speedLimit = Number((e.target as HTMLInputElement).value)));
+// Speed settings persist between sessions: the sliders are the tuning surface,
+// and nobody wants to re-dial them after a refresh. v2: the v1 turret default
+// (45 °/s) was far too slow — the wire takes up to 540 — so the key is bumped
+// and old saves are dropped rather than pinning everyone back to 45.
+const SPEED_KEY = 'rmw.speed.v2';
+const speedSliders: Array<[string, (v: number) => void]> = [
+  ['speed-limit', (v) => (input.speedLimit = v)],
+  ['turn-rate', (v) => (input.turnRate = v)],
+  ['min-wz', (v) => (input.minWz = v)],
+  ['gimbal-speed', (v) => (input.gimbalSpeed = v)],
+  ['boost-factor', (v) => (input.boostFactor = v)],
+];
+try {
+  const saved = JSON.parse(localStorage.getItem(SPEED_KEY) ?? '{}') as Record<string, number>;
+  for (const [id, set] of speedSliders) {
+    const v = Number(saved[id]);
+    if (Number.isFinite(v)) { set(v); $<HTMLInputElement>(id).value = String(v); }
+  }
+} catch { /* first run */ }
+const saveSpeed = () => {
+  try {
+    localStorage.setItem(SPEED_KEY, JSON.stringify({
+      'speed-limit': input.speedLimit, 'turn-rate': input.turnRate,
+      'min-wz': input.minWz, 'gimbal-speed': input.gimbalSpeed,
+      'boost-factor': input.boostFactor,
+    }));
+  } catch { /* private mode */ }
+};
+for (const [id, set] of speedSliders)
+  $<HTMLInputElement>(id).addEventListener('input', (e) => {
+    set(Number((e.target as HTMLInputElement).value));
+    saveSpeed();
+  });
+
+// Right-stick mode indicator: the driver must know which job the stick has.
+const stickReadout = $<HTMLDivElement>('stick-mode-readout');
+const renderStickMode = () => {
+  stickReadout.textContent = input.stickTurret
+    ? 'right stick: TURRET yaw/pitch — T or the mapped button swaps back to turn'
+    : 'right stick: chassis turn — T or a mapped button swaps it to turret';
+};
+renderStickMode();
+
+// ------------------------------------------------------- gamepad calibration --
+
+const calibReadout = $<HTMLDivElement>('pad-calib-readout');
+const dzSlider = $<HTMLInputElement>('pad-deadzone');
+
+function renderCalib(): void {
+  const c = input.padCalib;
+  calibReadout.textContent = c ? describePadCalib(c) : 'no calibration stored — fixed 0.12 deadzone';
+  dzSlider.value = String(c?.deadzone ?? 0.12);
+}
+
+async function runPadCalibration(): Promise<void> {
+  const btn = $btn('pad-calibrate');
+  if (document.visibilityState === 'hidden' || btn.disabled) return; // sampler would measure throttling
+  btn.disabled = true;
+  try {
+    const c = await calibratePad(5, (s) => { btn.textContent = `calibrating… ${s.toFixed(1)} s — hands off`; });
+    input.padCalib = c;
+    savePadCalib(c);
+    log('info', `pad calibrated: ${describePadCalib(c)}`);
+    renderCalib();
+  } catch (e) {
+    log('warn', `calibration failed: ${(e as Error).message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'calibrate — 5 s, sticks at rest';
+  }
+}
+
+$btn('pad-calibrate').addEventListener('click', () => void runPadCalibration());
+
+$btn('pad-calib-clear').addEventListener('click', () => {
+  clearPadCalib();
+  input.padCalib = null;
+  renderCalib();
+  log('info', 'pad calibration cleared — back to the fixed 0.12 deadzone');
+});
+
+dzSlider.addEventListener('input', () => {
+  const dz = Number(dzSlider.value);
+  // Slider override without a measurement: keep any measured offsets, just
+  // move the threshold. This is the manual "min values" control.
+  input.padCalib = { offsets: input.padCalib?.offsets ?? [], deadzone: dz, padId: input.padCalib?.padId, at: input.padCalib?.at };
+  savePadCalib(input.padCalib);
+  calibReadout.textContent = `deadzone ${dz.toFixed(2)} (manual)`;
+});
+
+renderCalib();
+
+// ---------------------------------------------------------- pad button map --
+
+function renderPadMap(): void {
+  const box = $<HTMLDivElement>('pad-map');
+  box.textContent = '';
+  for (const b of PAD_BUTTONS) {
+    const row = document.createElement('label');
+    row.className = 'pad-map-row';
+    const name = document.createElement('span');
+    name.textContent = b.label;
+    const sel = document.createElement('select');
+    for (const a of PAD_ACTIONS) {
+      const o = document.createElement('option');
+      o.value = a.id; o.textContent = a.label;
+      sel.appendChild(o);
+    }
+    sel.value = input.padMap[b.index] ?? 'none';
+    sel.addEventListener('change', () => {
+      input.padMap[b.index] = sel.value as PadAction;
+      savePadMap(input.padMap);
+      log('info', `${b.label} → ${sel.value}`);
+    });
+    row.append(name, sel);
+    box.appendChild(row);
+  }
+}
+renderPadMap();
+
+$btn('pad-map-reset').addEventListener('click', () => {
+  input.padMap = { ...DEFAULT_PADMAP };
+  savePadMap(input.padMap);
+  renderPadMap();
+  log('info', 'pad map reset to defaults');
+});
+
+// Pad-mapped actions that the portal also shows as buttons: keep the UI honest.
+input.onPadAction = (a) => {
+  if (a === 'calibrate') { log('info', 'pad calibration started from pad button'); void runPadCalibration(); }
+  else if (a === 'suspend') {
+    $btn('suspend-toggle').classList.toggle('active', input.gimbalSuspended);
+    log('info', `turret suspend → ${input.gimbalSuspended ? 'on' : 'off'}`);
+  } else if (a === 'boost') log('info', `boost → ${input.padBoost ? `on ×${input.boostFactor}` : 'off'}`);
+  else if (a === 'stick_mode') {
+    renderStickMode();
+    log('info', `right stick → ${input.stickTurret ? 'turret' : 'chassis turn'}`);
+  }
+};
+
+// ------------------------------------------------------- layout / telemetry --
+
+// Panel show/hide, persisted: the right column is long, and a driver who only
+// uses pad + drive wants the rest out of the way.
+const LAYOUT_KEY = 'rmw.layout.v1';
+const PANELS: Array<[string, string]> = [
+  ['movement-panel', 'Movement'], ['drive-panel', 'Drive'], ['pad-panel', 'Gamepad'],
+  ['padmap-panel', 'Pad buttons'], ['turret-panel', 'Turret'], ['shooter-panel', 'Shooter'],
+  ['led-panel', 'Chassis LEDs'], ['sensors-panel', 'Sensors'], ['log-panel', 'Log'],
+];
+let hiddenPanels: Record<string, boolean> = {};
+try { hiddenPanels = JSON.parse(localStorage.getItem(LAYOUT_KEY) ?? '{}') as Record<string, boolean>; } catch { /* first run */ }
+const layoutBox = $<HTMLDivElement>('layout-toggles');
+for (const [id, label] of PANELS) {
+  const row = document.createElement('label');
+  row.className = 'check';
+  const cb = document.createElement('input');
+  cb.type = 'checkbox';
+  cb.checked = !hiddenPanels[id];
+  $<HTMLElement>(id).hidden = !!hiddenPanels[id];
+  cb.addEventListener('change', () => {
+    $<HTMLElement>(id).hidden = !cb.checked;
+    hiddenPanels[id] = !cb.checked;
+    try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(hiddenPanels)); } catch { /* private mode */ }
+  });
+  row.append(cb, document.createTextNode(` ${label}`));
+  layoutBox.appendChild(row);
+}
+
+// Telemetry stream switch: the gateway stops fanning ~10 Hz of sensor JSON to
+// this socket. The robot-side subscriptions stay (the gateway needs them), so
+// this is a wire/bandwidth switch for the browser, not a robot-side change.
+const TELE_KEY = 'rmw.telemetry.v1';
+const teleToggle = $<HTMLInputElement>('telemetry-toggle');
+teleToggle.checked = localStorage.getItem(TELE_KEY) !== 'off';
+teleToggle.addEventListener('change', () => {
+  conn.send({ c: 'telemetry', on: teleToggle.checked });
+  try { localStorage.setItem(TELE_KEY, teleToggle.checked ? 'on' : 'off'); } catch { /* private mode */ }
+  if (!teleToggle.checked) for (const k of Object.keys(telemetry)) delete telemetry[k];
+  log('info', `telemetry stream ${teleToggle.checked ? 'on' : 'off'}`);
+});
 
 canvas.addEventListener('wheel', (e) => {
   e.preventDefault();

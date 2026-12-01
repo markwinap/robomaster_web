@@ -11,12 +11,16 @@
  *   serial  → a raw byte stream: the robot's USB CDC gadget (`/dev/cu.usbmodem*`
  *             on macOS, `/dev/ttyACM*` on Linux) or a UART. Nothing is
  *             installed on the robot and no network is involved.
+ *   tcp     → the same raw byte stream over the bus router's wireless pc route
+ *             (dji.json `mb_route_table.system.31`, TCP 22350). It only exists
+ *             after that entry is patched to status 1 — see NOTES/16.
  *
  * A transport hands up whole frames and takes whole encoded frames, so
  * RobotLink never learns about datagrams, partial reads or CRC resync.
  */
 import dgram from 'node:dgram';
 import fs from 'node:fs';
+import net from 'node:net';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import * as duml from '@rmw/core';
@@ -176,6 +180,125 @@ export class SerialTransport extends EventEmitter implements Transport {
     this.stopping = true;
     void this.queue.finally(() => this.handle?.close());
     this.handle = null;
+    this.emit('close');
+  }
+}
+
+/**
+ * TCP carrier — the bus router's wireless pc route, not DJI's network SDK proxy.
+ *
+ * The S1's `dji.json` declares a pc/3 route (`mb_route_table.system.31`,
+ * TCP 22350, `protocol: "v1"`) that ships with `status: 0`, so the listener is
+ * never created. Flipping it to 1 (patched copy on /data, `DJI_JSON=` — see
+ * NOTES/16) makes `dji_sys` speak plain DUML frames over TCP: identical framing
+ * to the serial transport, no proxy, no 3f/d4, sender/receiver bytes dispatched
+ * by the bus router. VERIFIED on fw 00.06.0521: 48/01 and 00/51 answer from the
+ * patched route.
+ *
+ * Two directions, one frame stream:
+ *   dial   — the gateway connects to the robot's listening port (stock route
+ *            shape: `server: true`, local_port 22350).
+ *   listen — the gateway binds a port and waits for the robot to dial it
+ *            (route flipped to `server: false`, remote_address = this host).
+ *            The robot's wl client reconnects on its own, so this direction
+ *            survives gateway restarts without touching the robot.
+ */
+export interface TcpTransportOptions {
+  /** dial mode: robot address to connect to */
+  host?: string;
+  port: number;
+  /** listen mode: bind this port and wait for the robot to connect */
+  listen?: boolean;
+  /** listen mode: how long open() waits for the robot before failing (the
+   *  gateway's dial() backoff then retries us) */
+  waitMs?: number;
+}
+
+export class TcpTransport extends EventEmitter implements Transport {
+  readonly label: string;
+  private readonly o: TcpTransportOptions;
+  private deframer = new duml.StreamDeframer();
+  private sock: net.Socket | null = null;
+  private server: net.Server | null = null;
+  private stopping = false;
+
+  constructor(o: TcpTransportOptions) {
+    super();
+    this.o = o;
+    this.label = o.listen ? `tcp listen :${o.port}` : `tcp ${o.host}:${o.port}`;
+  }
+
+  async open(): Promise<void> {
+    if (this.o.listen) return this.openListen();
+    const sock = net.connect(this.o.port, this.o.host!);
+    await new Promise<void>((res, rej) => {
+      sock.once('connect', res);
+      sock.once('error', rej);
+    });
+    this.attach(sock);
+  }
+
+  private openListen(): Promise<void> {
+    const server = net.createServer();
+    this.server = server;
+    server.on('error', (e) => this.emit('log', { level: 'warn', msg: `tcp listen: ${e.message}`, ts: Date.now() }));
+    server.on('connection', (sock) => {
+      if (this.sock) {
+        // one pc/3 slot on the robot; a second dialer gets the door, not the bus
+        this.emit('log', { level: 'warn', msg: 'tcp: second client, replacing the first', ts: Date.now() });
+        this.sock.destroy();
+      }
+      this.attach(sock);
+    });
+    return new Promise<void>((res, rej) => {
+      server.listen(this.o.port, () => {
+        this.emit('log', { level: 'info', msg: `tcp: waiting for the robot to dial :${this.o.port}`, ts: Date.now() });
+      });
+      server.once('error', rej);
+      const timer = setInterval(() => {
+        if (this.sock) {
+          clearInterval(timer);
+          res();
+        } else if (this.stopping) {
+          clearInterval(timer);
+          rej(new Error('tcp transport closed while listening'));
+        }
+      }, 100);
+      const wait = this.o.waitMs ?? 30_000;
+      setTimeout(() => {
+        clearInterval(timer);
+        if (!this.sock) rej(new Error(`no robot dial-in within ${wait / 1000} s on :${this.o.port} — is the pc route's remote_address this host?`));
+      }, wait).unref();
+    });
+  }
+
+  private attach(sock: net.Socket): void {
+    this.sock = sock;
+    sock.on('data', (b) => {
+      for (const f of this.deframer.feed(new Uint8Array(b))) this.emit('frame', f);
+    });
+    sock.on('error', (e) => this.emit('log', { level: 'warn', msg: `tcp: ${e.message}`, ts: Date.now() }));
+    sock.on('close', () => {
+      this.sock = null;
+      if (this.stopping) return;
+      this.emit('log', { level: 'warn', msg: `${this.label} dropped: ${this.deframer.stats.frames} frames, ${this.deframer.stats.junk} junk bytes`, ts: Date.now() });
+      // listen mode keeps its server: the robot's wl client redials and the
+      // gateway's dial() re-runs the session over the new socket
+      this.emit('close');
+    });
+  }
+
+  write(bytes: Uint8Array): void {
+    if (!this.sock) throw new Error('tcp transport is closed');
+    this.sock.write(bytes);
+  }
+
+  close(): void {
+    this.stopping = true;
+    this.sock?.destroy();
+    this.sock = null;
+    this.server?.close();
+    this.server = null;
     this.emit('close');
   }
 }

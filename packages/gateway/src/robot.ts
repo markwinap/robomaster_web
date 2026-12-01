@@ -13,9 +13,11 @@
  *
  * Two carriers, one state machine. The differences are all in connect() and
  * come from what the S1 actually does on each (NOTES/13 §2.1/§2.3):
- *  - 3f/d4 SET_SDK_CONNECTION is a network-only step: it hands the proxy the
- *    UDP source address to push to. There is nothing to hand over a cable.
+ *  - 3f/d4 SET_SDK_CONNECTION is a network-proxy-only step: it hands the proxy
+ *    the UDP source address to push to. Nothing to hand over a cable, and
+ *    nothing over the wireless pc/3 route either — both are raw frame streams.
  *  - the USB gadget's host slot is packid 0x0a (host 1000); 0xc9 is ignored.
+ *    The wireless route's slot is pc/3, packid 0x6a (host 1003).
  *  - per-device receiver bytes (chassis 0xc3, gimbal 0x04, gun 0x17) are only
  *    honoured by the FC on a raw bus; the network proxy wants 0x09 everywhere.
  *  - subscriptions outlive the link, so msg_ids are deleted before reuse.
@@ -23,8 +25,9 @@
 import net from 'node:net';
 import { EventEmitter } from 'node:events';
 import * as duml from '@rmw/core';
-import { SerialTransport, UdpTransport } from './transport.ts';
+import { SerialTransport, TcpTransport, UdpTransport } from './transport.ts';
 import type { Transport } from './transport.ts';
+import type { TcpTransportOptions } from './transport.ts';
 
 export interface RobotLinkOptions {
   robotIp: string;
@@ -45,6 +48,18 @@ export interface RobotLinkOptions {
    *  character device path, no bridge and no network service involved. */
   serialPath?: string;
   serialBaud?: number;
+  /** the wireless DUML route (patched dji.json pc/3, TCP 22350): same frame
+   *  stream as the serial path, over WiFi. Mutually exclusive with serialPath. */
+  tcp?: TcpTransportOptions;
+  /**
+   * Minimum command floor, applied to every 3f/21 before it reaches the wire:
+   * |x|,|y| below `xy` m/s and |z| below `z` deg/s are sent as zero. A stick at
+   * rest is not exactly zero — the portal's gamepad axes and the FC's own gyro
+   * both drift — and a sub-threshold yaw command is indistinguishable from
+   * that drift on the wire. 0 = off (default): the floor is a measured call,
+   * not a guess (tools/drift-probe.ts produces the numbers).
+   */
+  driveDeadzone?: { xy: number; z: number };
   /** inject a transport (tests); overrides serialPath/robotIp */
   transport?: Transport;
 }
@@ -118,19 +133,27 @@ export class RobotLink extends EventEmitter {
     return !!this.opts.serialPath;
   }
 
-  /** true when the FC, not DJI's proxy, dispatches our receiver byte */
-  private get rawBus(): boolean {
-    return this.serial || !!this.opts.busBridge;
+  /** true when the carrier is a raw DUML stream — the cable, or the patched
+   *  wireless pc/3 route. No DJI network proxy sits in front of either. */
+  private get rawStream(): boolean {
+    return this.serial || !!this.opts.tcp;
   }
 
-  /** our own address: the gadget has one host slot, packid 0x0a */
+  /** true when the FC, not DJI's proxy, dispatches our receiver byte */
+  private get rawBus(): boolean {
+    return this.rawStream || !!this.opts.busBridge;
+  }
+
+  /** our own address: the gadget has one host slot (0x0a); the wireless route
+   *  is declared as pc/3 (0x6a) and the router resolves replies back to it */
   private get hostPackid(): number {
+    if (this.opts.tcp) return duml.PC3_PACKID;
     return this.serial ? duml.HOST_PACKID : duml.CLIENT_PACKID;
   }
 
-  /** media needs the network proxy's TCP 40921/40922, so a cable has none */
+  /** media needs the network proxy's TCP 40921/40922, so a raw stream has none */
   private get mediaEnabled(): boolean {
-    return !this.opts.noMedia && !this.serial;
+    return !this.opts.noMedia && !this.rawStream;
   }
 
   private log(level: string, msg: string) {
@@ -143,18 +166,21 @@ export class RobotLink extends EventEmitter {
     const { robotIp, clientPort, connection } = this.opts;
     this.transport =
       this.opts.transport ??
-      (this.serial
-        ? new SerialTransport({ path: this.opts.serialPath!, baud: this.opts.serialBaud })
-        : new UdpTransport({ host: robotIp, cmdPort: CMD_PORT, clientPort }));
+      (this.opts.tcp
+        ? new TcpTransport(this.opts.tcp)
+        : this.serial
+          ? new SerialTransport({ path: this.opts.serialPath!, baud: this.opts.serialBaud })
+          : new UdpTransport({ host: robotIp, cmdPort: CMD_PORT, clientPort }));
     this.transport.on('frame', (f) => this.onFrame(f));
     this.transport.on('log', (e) => this.emit('log', e));
     await this.transport.open();
     this.log('info', `transport ${this.transport.label}`);
 
     // [1] SET_SDK_CONNECTION from the real socket (0.0.0.0 = use source addr).
-    // Network only: this exists to hand the proxy a UDP source address, and on
-    // the USB channel it is not answered at all (NOTES/13 §2.3).
-    if (!this.serial) {
+    // Network-proxy only: this exists to hand the proxy a UDP source address,
+    // and on the raw-stream carriers (USB gadget, wireless pc/3) it is not
+    // answered at all (NOTES/13 §2.3, NOTES/16).
+    if (!this.rawStream) {
       const conn = await this.request(duml.sdkConnection({ connection, port: clientPort }), PROXY_PORT);
       const state = conn.payload[1] ?? 0;
       if (state === 1) throw new Error('robot rejected SDK connection (service busy)');
@@ -225,7 +251,9 @@ export class RobotLink extends EventEmitter {
 
   private async readIdentity(): Promise<void> {
     // best effort on every carrier; on the USB channel the robot pushes 00/01
-    // versions unsolicited rather than answering reads, so keep it short
+    // versions unsolicited rather than answering reads, so keep it short. The
+    // wireless pc/3 route does answer 00/51 (VERIFIED), so it gets the full
+    // network timeout.
     const to = this.serial ? 600 : 1500;
     const sn = await this.request(duml.getSn(), CMD_PORT, to);
     const len = sn.payload[1] ?? 0;
@@ -347,6 +375,15 @@ export class RobotLink extends EventEmitter {
 
   /** 3f/21 velocity — fire-and-forget at up to 20 Hz from the client */
   drive(x: number, y: number, zDegPerSec: number): void {
+    // Command floor first: a sub-threshold vector is drift, not intent, and
+    // zeroing it here means the lockout check below sees a zero and lets it
+    // through — zeros are never locked out.
+    const dz = this.opts.driveDeadzone;
+    if (dz) {
+      if (Math.abs(x) < dz.xy) x = 0;
+      if (Math.abs(y) < dz.xy) y = 0;
+      if (Math.abs(zDegPerSec) < dz.z) zDegPerSec = 0;
+    }
     // A starved client is not allowed to latch a speed (see the failsafe block):
     // its keepalive cannot hold one, so every non-zero frame it sends becomes a
     // lurch the gateway has to cancel half a second later. Zeros always pass.
@@ -411,6 +448,22 @@ export class RobotLink extends EventEmitter {
     this.emit('state', { ...this.state });
   }
 
+  /**
+   * 3f/19 chassis work mode after the session is up. Mode 1 (sdk) is what
+   * connect() arms to make the FC accept 3f/20/21 at all; dropping back to 0
+   * (fpv) while idle is the only lever this protocol has over the FC's own
+   * yaw loop — the FC never times a latched speed out, and there is no
+   * gyro-reset opcode anywhere in the frame table (NOTES/13 §10 row 36), so
+   * a heading-hold that chases gyro drift can only be stopped by taking the
+   * chassis out of the mode that runs it.
+   */
+  async setWorkMode(mode: 0 | 1 | 2 | 3): Promise<void> {
+    const ack = await this.request(duml.chassisWorkMode(mode));
+    if (ack.payload[0] !== 0 && ack.payload[0] !== 0x50)
+      throw new Error(`3f/19 work mode ${mode}: retcode ${ack.payload[0]}`);
+    this.log('info', `chassis work mode → ${mode}`);
+  }
+
   async photo(): Promise<void> {
     await this.request(duml.takePhoto());
   }
@@ -435,8 +488,8 @@ export class RobotLink extends EventEmitter {
    */
   startVideo(res: 0 | 1 | 2 = 0): void {
     if (!this.mediaEnabled) {
-      this.log('warn', this.serial
-        ? 'video needs the network media service — not available over the USB/serial transport'
+      this.log('warn', this.rawStream
+        ? 'video needs the network media service — not available over the USB/serial or wireless pc/3 transport'
         : 'video requested but this firmware has no media service (--no-media)');
       return;
     }
@@ -579,6 +632,10 @@ export class RobotLink extends EventEmitter {
 
   /** called when the last browser client goes away */
   clientFailsafe(): void {
+    // a ws 'close' can land after close(): the transport is already gone and
+    // the exit zeroing in close() has run — firing here would throw on a null
+    // transport, out of an event handler, as an uncaughtException
+    if (this.closed) return;
     if (this.driveActive) this.drive(0, 0, 0);
     this.gimbalSpeed(0, 0, 0);
   }

@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import dgram from 'node:dgram';
 import { EventEmitter } from 'node:events';
+import { WebSocket } from 'ws';
 import * as duml from '@rmw/core';
 import { RobotLink } from '../src/robot.ts';
 import { MockRobot } from '../src/mock-robot.ts';
+import { startGateway } from '../src/server.ts';
 import type { Transport } from '../src/transport.ts';
 
 function waitFor<T>(em: EventEmitter, event: string, pred?: (v: T) => boolean, ms = 4000): Promise<T> {
@@ -339,6 +341,108 @@ test('a client that cannot keep a speed alive loses the right to drive', async (
     await new Promise((r) => setTimeout(r, 2100));
     link.drive(0, 0, 60);
     assert.equal(speeds.at(-1)?.[2], 60, 'drive comes back when the lockout expires');
+  } finally {
+    link.close();
+    std.stop();
+  }
+});
+
+test('the telemetry switch stops the fan-out to one client, not the others', async () => {
+  // {"c":"telemetry","on":false} is a per-socket wire switch: a browser that
+  // is not watching the HUD should not pay for ~10 Hz of sensor JSON, while
+  // every other client (and the gateway's own state) keeps flowing.
+  const std = new MockRobot({ proxy: 30_030, cmd: 20_020, video: 40_921 });
+  await std.start();
+  const gw = startGateway({
+    robotIp: '127.0.0.1',
+    clientPort: 10_399,
+    connection: 1,
+    noMedia: true,
+    subscriptions: { attitude: 10 },
+    wsPort: 18_099,
+  });
+  gw.link.on('log', () => undefined);
+
+  const open = () => new Promise<WebSocket>((res, rej) => {
+    const ws = new WebSocket('ws://127.0.0.1:18099/ws');
+    ws.on('open', () => res(ws));
+    ws.on('error', rej);
+  });
+  const firstTelemetry = (ws: WebSocket) => new Promise<void>((res, rej) => {
+    const t = setTimeout(() => rej(new Error('no telemetry within 5 s — session never armed')), 5000);
+    ws.on('message', (raw: Buffer) => {
+      try { if (JSON.parse(raw.toString()).t === 'telemetry') { clearTimeout(t); res(); } } catch { /* ignore */ }
+    });
+  });
+  const countTelemetry = (ws: WebSocket, ms: number) => new Promise<number>((res) => {
+    let n = 0;
+    ws.on('message', (raw: Buffer) => {
+      try { if (JSON.parse(raw.toString()).t === 'telemetry') n++; } catch { /* ignore */ }
+    });
+    setTimeout(() => res(n), ms);
+  });
+
+  const a = await open(), b = await open();
+  try {
+    // the gateway dials the mock with backoff — wait for the stream itself
+    // rather than a fixed settle, or the first window measures an unarmed session
+    await firstTelemetry(a); await firstTelemetry(b);
+    a.send(JSON.stringify({ c: 'telemetry', on: false }));
+    await new Promise((res) => setTimeout(res, 150)); // let the switch land
+    const [aOff, bStill] = await Promise.all([countTelemetry(a, 600), countTelemetry(b, 600)]);
+    assert.equal(aOff, 0, 'the opted-out client goes silent');
+    assert.ok(bStill > 0, 'the other client is untouched');
+    a.send(JSON.stringify({ c: 'telemetry', on: true }));
+    await new Promise((res) => setTimeout(res, 150));
+    assert.ok((await countTelemetry(a, 600)) > 0, 'opting back in resumes the stream');
+  } finally {
+    a.close(); b.close(); // open sockets keep server.close() — and the test runner — waiting
+    gw.close();
+    std.stop();
+  }
+});
+
+test('the drive deadzone floors sub-threshold vectors to zero on the wire', async () => {
+  // The other twitch source: a stick at rest is not exactly zero, and a 1 deg/s
+  // yaw command is indistinguishable from the FC's own drifting yaw estimate
+  // (~1.25 deg/s on a stationary S1, NOTES/13 §10 row 36). With a floor set,
+  // anything below it must leave the gateway as an exact zero — the robot's
+  // heading loop can then rest, instead of chasing drift at 20 Hz.
+  const std = new MockRobot({ proxy: 30_030, cmd: 20_020, video: 40_921 });
+  await std.start();
+
+  const link = new RobotLink({
+    robotIp: '127.0.0.1',
+    clientPort: 10_345,
+    connection: 1,
+    noMedia: true,
+    subscriptions: { attitude: 10 },
+    driveDeadzone: { xy: 0.05, z: 2 },
+  });
+  link.on('log', () => undefined);
+
+  try {
+    await link.connect();
+    const speeds: number[][] = [];
+    const tr = linkTransport(link);
+    const orig = tr.write.bind(tr);
+    tr.write = (bytes: Uint8Array, port?: number) => {
+      for (const f of duml.decodeAll(bytes)) {
+        if (f.cmdSet !== 0x3f || f.cmdId !== 0x21) continue;
+        const v = new DataView(f.payload.buffer, f.payload.byteOffset, f.payload.byteLength);
+        speeds.push([v.getFloat32(0, true), v.getFloat32(4, true), v.getFloat32(8, true)]);
+      }
+      orig(bytes, port);
+    };
+
+    link.drive(0.03, 0.01, 1.5); // all three under the floor
+    assert.deepEqual(speeds.at(-1), [0, 0, 0], 'drift-sized vector goes out as exact zeros');
+    link.drive(0.2, 0.01, 30); // x and z real intent, y drift
+    const near = (a: number[] | undefined, e: number[]) =>
+      !!a && a.length === 3 && a.every((v, i) => Math.abs(v - e[i]!) < 1e-5);
+    assert.ok(near(speeds.at(-1), [0.2, 0, 30]), `per-axis floor: real axes pass, drifting axes zero (got ${speeds.at(-1)})`);
+    link.drive(0, 0, 0);
+    assert.deepEqual(speeds.at(-1), [0, 0, 0], 'zero stays zero');
   } finally {
     link.close();
     std.stop();
