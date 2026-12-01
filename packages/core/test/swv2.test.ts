@@ -4,10 +4,13 @@ import { readFileSync } from 'node:fs';
 import {
   MANAGE_TAIL,
   STICK_CHANNELS,
+  STICK_CMD_ID,
+  STICK_CMD_SET,
   STICK_IDLE,
   STICK_MASK_ALL,
   STICK_MASK_TRANSLATE,
   STICK_MASK_TURRET,
+  STICK_PAYLOAD_LEN,
   STICK_TRAVEL,
   SWV2_LINK,
   SWV2_PORT,
@@ -123,17 +126,18 @@ test('type-4 control packet round-trips, including the negotiated channel count'
   assert.equal(p.dumlLen, 48);
   assert.equal(toHex(buildControl(p.seqField, p.channels!, p.frames!)), toHex(V.control4));
 
-  // Two DUML v2 frames ride in one packet; both are 00/01 keepalives.
+  // Two DUML v2 frames ride in one packet; both are SPECIAL/RM_CONTROL stick
+  // frames with nothing held — the app's at-rest constant.
   const frames = decodeV2All(p.frames!);
   assert.equal(frames.length, 2);
   assert.deepEqual(
-    frames.map((f) => [f.cmdSet, f.cmdId, f.sender, f.receiver]),
+    frames.map((f) => [f.cmdType, f.cmdSet, f.cmdId, f.sender, f.receiver]),
     [
-      [0x00, 0x01, 0x02, 0x09],
-      [0x00, 0x01, 0x02, 0x09],
+      [0x00, 0x01, 0x04, 0x02, 0x09],
+      [0x00, 0x01, 0x04, 0x02, 0x09],
     ],
   );
-  assert.equal(toHex(frames[0]!.payload), '040000042000010840000210');
+  assert.equal(toHex(frames[0]!.payload), '0000042000010840000210');
 });
 
 test('a control packet with no channel slots parses', () => {
@@ -156,16 +160,18 @@ test('type-5 reliable request round-trips', () => {
   assert.equal(p.ctr, 0x0133);
   const frames = decodeV2All(p.frames!)!;
   assert.equal(frames.length, 1);
-  assert.deepEqual([frames[0]!.cmdSet, frames[0]!.cmdId], [0x00, 0x3f]);
-  assert.equal(toHex(frames[0]!.payload), '04010101');
+  assert.deepEqual([frames[0]!.cmdType, frames[0]!.cmdSet, frames[0]!.cmdId], [0x00, 0x3f, 0x04],
+    'RM/SPECIAL_CONTROL — the app sends this 70 times per session, args 010101');
+  assert.equal(toHex(frames[0]!.payload), '010101');
   assert.equal(toHex(buildReliable(p.seqField, p.prevSeqField!, p.ctr!, p.frames!)), toHex(V.reliable5));
 });
 
-test('type-3 reply decodes (00/3f buffer name, sent to the media host 0x28)', () => {
+test('type-3 reply decodes (COMMON/cmd01 buffer name, sent to the media host 0x28)', () => {
   const p = parsePacket(V.reply3)!;
   assert.equal(p.type, SWV2_TYPE.R2P_RELIABLE);
   const [f] = decodeV2All(p.frames!);
-  assert.deepEqual([f!.cmdSet, f!.cmdId, f!.sender, f!.receiver], [0xc0, 0x00, 0x28, 0x02]);
+  assert.deepEqual([f!.cmdType, f!.cmdSet, f!.cmdId, f!.sender, f!.receiver],
+    [0xc0, 0x00, 0x01, 0x28, 0x02], 'cmd_type ACK+want-ack');
   assert.ok(f!.payload.includes(0x57), 'carries the buffer name XW0607_1860AC01');
 });
 
@@ -221,21 +227,58 @@ test('type-2 video has no per-packet framing: a NAL straddles the boundary', () 
   assert.ok(parser.avcC);
 });
 
-test('telemetry arrives as DUML v2 inside a type-1 packet (40/48)', () => {
+test('telemetry arrives as DUML v2 inside a type-1 packet (VIRTUAL_BUS/DATA_ANALYSIS)', () => {
   const p = parsePacket(V.telem1)!;
   assert.equal(p.type, SWV2_TYPE.R2P_CONTROL);
   const [f] = decodeV2All(p.frames!);
-  assert.deepEqual([f!.cmdSet, f!.cmdId, f!.sender, f!.receiver], [0x40, 0x48, 0x09, 0x02]);
-  assert.equal(toHex(f!.payload), '08000ac3005700f6ff460000');
+  assert.deepEqual([f!.cmdType, f!.cmdSet, f!.cmdId, f!.sender, f!.receiver],
+    [0x40, 0x48, 0x08, 0x09, 0x02], '0x48/0x08 = VIRTUAL_BUS/DATA_ANALYSIS, the 1 Hz and 10 Hz pushes');
+  assert.equal(toHex(f!.payload), '000ac3005700f6ff460000', 'cmd_id 08 is part of the header, not the payload');
 });
 
 test('v2 frame encode/decode round-trip', () => {
-  const f = { sender: 0x02, receiver: 0x09, seq: 0x3e8a, flags: 0x20, cmdSet: 0x00, cmdId: 0x01, payload: unhex('040000042000010840000210') };
+  const f = {
+    sender: 0x02, receiver: 0x09, seq: 0x3e8a, cmdType: 0x00, cmdSet: 0x01, cmdId: 0x04,
+    payload: unhex('0000042000010840000210'),
+  };
   const raw = encodeV2(f);
   assert.equal(raw[0], 0x55);
-  assert.equal(raw[1], raw.length, 'single length byte, total incl. crc16');
+  assert.equal(raw[1], raw.length, 'length is total incl. crc16, low byte here');
+  assert.equal(raw[2] & 0x03, 0, 'high bits of the 10-bit length, zero under 256 bytes');
+  assert.equal(raw[2] & 0x04, 0x04, 'bit 3 is the marker every captured frame carries');
+  assert.equal(raw[3], 0x20, 'byte 3 is crc8 over bytes 0..2 — the value the app puts there');
+  assert.deepEqual([raw[8], raw[9], raw[10]], [0x00, 0x01, 0x04], 'cmd_type, cmd_set, cmd_id');
   const [back] = decodeV2All(raw);
-  assert.deepEqual(back, { ...f });
+  assert.deepEqual(back, f);
+});
+
+/**
+ * Real v2 frames lifted out of an app session, one per command the app used.
+ * Re-encoding each byte-exactly pins the 10-bit length, the header crc8 and the
+ * three id bytes to bytes a robot put on the wire.
+ */
+const V2_GOLDEN = readFileSync(new URL('./fixtures/v2-golden.txt', import.meta.url), 'utf8')
+  .split('\n')
+  .filter((l) => l && !l.startsWith('#'))
+  .map((l) => {
+    const [name, hex] = l.split('\t');
+    return { name: name!, hex: hex! };
+  });
+
+test('every captured v2 frame decodes and re-encodes byte for byte', () => {
+  assert.ok(V2_GOLDEN.length >= 40, `${V2_GOLDEN.length} frames loaded`);
+  for (const g of V2_GOLDEN) {
+    const raw = unhex(g.hex);
+    const frames = decodeV2All(raw);
+    assert.equal(frames.length, 1, `${g.name} decodes as exactly one frame`);
+    const f = frames[0]!;
+    assert.equal(f.cmdType & ~0xc0, 0, `${g.name} cmd_type is one of REQ/REQ_ACK/ACK/ACK_ACK`);
+    assert.equal(toHex(encodeV2(f)), g.hex, `${g.name} re-encode`);
+  }
+  // the stick frame is in there, and it is the app's own bytes
+  const stick = V2_GOLDEN.find((g) => g.name === 'type00_set01_id04')!;
+  const [f] = decodeV2All(unhex(stick.hex));
+  assert.equal(toHex(f!.payload), toHex(STICK_IDLE), 'the captured frame is the at-rest constant');
 });
 
 // -------------------------------------------------- flow control (the trap) --
@@ -292,18 +335,18 @@ test('manage + ack sequence marks the session open', () => {
 });
 
 /**
- * The `00/01` stick payload — the app's actuation frame (NOTES/14 §1.9).
+ * The SPECIAL/RM_CONTROL stick payload — the app's actuation frame (NOTES/14 §1.9).
  *
  * The golden vectors come from `gen_golden_stick.py`, which runs the research
- * repo's `tools/sw_v2_client.py`: that codec round-trips 6 131 of 6 131 `00/01`
- * frames captured from the official app against a real S1. So these bytes are the
+ * repo's `tools/sw_v2_client.py`: that codec round-trips 2 322 of 2 322 stick
+ * frames captured from the official app driving a real S1. So these bytes are the
  * robot's own input contract, not a reading of the spec.
  */
 const STICK_GOLDEN = readFileSync(new URL('./fixtures/stick-golden.txt', import.meta.url), 'utf8')
   .split('\n')
   .filter((l) => l && !l.startsWith('#'))
   .map((l) => {
-    const [name, offsets, hex, mask, valid] = l.split('\t');
+    const [name, offsets, hex, mask, fire] = l.split('\t');
     return {
       name: name!,
       channels: Object.fromEntries(
@@ -311,21 +354,22 @@ const STICK_GOLDEN = readFileSync(new URL('./fixtures/stick-golden.txt', import.
       ) as Record<number, number>,
       hex: hex!,
       mask: Number(mask),
-      valid: valid === '1',
+      fire: fire === '1',
     };
   });
 
 test('stick codec reproduces the verified reference on every golden vector', () => {
   assert.ok(STICK_GOLDEN.length >= 60, `${STICK_GOLDEN.length} cases loaded`);
   for (const g of STICK_GOLDEN) {
-    // mask/valid are forced from the fixture so the encoder cannot hide a gate
+    // mask/fire are forced from the fixture so the encoder cannot hide a gate
     // decision behind its own default and still match
-    const forced = stickPack(g.channels, g.mask, g.valid);
+    const forced = stickPack(g.channels, g.mask, g.fire);
     assert.equal(Buffer.from(forced).toString('hex'), g.hex, `${g.name} encode`);
+    assert.equal(forced.length, STICK_PAYLOAD_LEN, `${g.name} length`);
     const back = stickUnpack(unhex(g.hex))!;
     assert.equal(back.mask, g.mask, `${g.name} mask`);
-    assert.equal(back.valid, g.valid, `${g.name} valid`);
-    assert.equal(back.spare, 0, `${g.name} bits 94-95 must stay clear`);
+    assert.equal(back.fire, g.fire, `${g.name} fire`);
+    assert.equal(back.spare, 0, `${g.name} bits 86-87 must stay clear`);
     const moved = Object.fromEntries([...back.offsets.entries()].filter(([, v]) => v));
     assert.deepEqual(moved, g.channels, `${g.name} decode`);
   }
@@ -334,16 +378,16 @@ test('stick codec reproduces the verified reference on every golden vector', () 
 test('the at-rest payload is the app’s own idle constant, byte for byte', () => {
   // This is the frame the old code called a device-version poll. It is the stick
   // frame with nothing held, and the app never stops sending it.
-  assert.equal(Buffer.from(stickPack({})).toString('hex'), '040000042000010840000210');
-  assert.equal(Buffer.from(STICK_IDLE).toString('hex'), '040000042000010840000210');
+  assert.equal(Buffer.from(stickPack({})).toString('hex'), '0000042000010840000210');
+  assert.equal(Buffer.from(STICK_IDLE).toString('hex'), '0000042000010840000210');
   const at = stickUnpack(STICK_IDLE)!;
   assert.equal(at.mask, 0);
-  assert.equal(at.valid, false, 'never set at mask 0 in 6 131 captured frames');
+  assert.equal(at.fire, false, 'never set without the fire button in 2 322 captured frames');
   assert.deepEqual(at.offsets, new Array(STICK_CHANNELS).fill(0), 'every channel centred');
-  // the bit-10 arithmetic progression that gives the constant its shape: 16 + 11k
+  // the bit-10 arithmetic progression that gives the constant its shape: 8 + 11k
   const set: number[] = [];
-  for (let i = 0; i < 96; i++) if ((STICK_IDLE[i >> 3]! >> (i & 7)) & 1) set.push(i);
-  assert.deepEqual(set.filter((b) => b >= 16), [26, 37, 48, 59, 70, 81, 92],
+  for (let i = 0; i < STICK_PAYLOAD_LEN * 8; i++) if ((STICK_IDLE[i >> 3]! >> (i & 7)) & 1) set.push(i);
+  assert.deepEqual(set.filter((b) => b >= 8), [18, 29, 40, 51, 62, 73, 84],
     'one bit per channel, step 11 — SBUS channel packing');
 });
 
@@ -363,10 +407,10 @@ test('the mask is derived from the offsets, as the app does', () => {
 
 test('offsets past the app’s travel clamp rather than wrapping through the field', () => {
   // The 11-bit field wraps: the research tool, which replays captures and never
-  // invents values, sends {1: 2000} as `040100841e00010840000230` — ch1 = -48, a
+  // invents values, sends {1: 2000} as `0100841e00010840000210` — ch1 = -48, a
   // reverse command born from a caller bug. A driver must not do that, so this
-  // port clamps to ±660 (robomaster_3ds/src/swv2.c does the same). Pinned here so
-  // the divergence from the tool is on the record.
+  // port clamps to ±660 (robomaster_3ds/src/swv2.c does the same). Pinned
+  // here so the divergence from the tool is on the record.
   assert.equal(Buffer.from(stickPack({ 1: 2000 })).toString('hex'), Buffer.from(stickPack({ 1: 660 })).toString('hex'));
   assert.equal(Buffer.from(stickPack({ 1: -9000 })).toString('hex'), Buffer.from(stickPack({ 1: -660 })).toString('hex'));
   assert.equal(stickUnpack(stickPack({ 4: -5000 }))!.offsets[4], -STICK_TRAVEL);
@@ -404,10 +448,12 @@ test('stickPacket puts the frame on the wire exactly as the app does', () => {
   assert.equal(p.channels![0]!.tx, robot.seqField, 'slot 0 is the stream counter we last received');
   const frames = decodeV2All(p.frames!);
   assert.equal(frames.length, 1);
-  assert.deepEqual({ set: frames[0]!.cmdSet, id: frames[0]!.cmdId }, { set: 0x00, id: 0x01 });
+  assert.deepEqual({ type: frames[0]!.cmdType, set: frames[0]!.cmdSet, id: frames[0]!.cmdId },
+    { type: 0x00, set: STICK_CMD_SET, id: STICK_CMD_ID },
+    'SPECIAL/RM_CONTROL, plain REQ — what the SDK on the robot calls the stick command');
   assert.equal(frames[0]!.sender, 0x02, 'mobile');
   assert.equal(frames[0]!.receiver, 0x09, 'dji_hdvt_uav, the process that turns sticks into motion');
-  assert.equal(Buffer.from(frames[0]!.payload).toString('hex'), '040300a4340001084000b225');
+  assert.equal(Buffer.from(frames[0]!.payload).toString('hex'), '0300a4340001084000b205');
   // default gate is both sticks engaged: the one setting that can never gate a
   // command off, so no client has to track which stick the user is holding
   assert.equal(stickUnpack(frames[0]!.payload)!.mask, STICK_MASK_ALL);
@@ -422,16 +468,17 @@ test('stickPacket puts the frame on the wire exactly as the app does', () => {
 
 test('the app’s captured type-4 control packet decodes as a stick frame', () => {
   // V.control4 is a real app→robot packet from the capture. Its two DUML frames
-  // are `00/01` at-rest frames — proof the codec reads live traffic, not just the
+  // are at-rest stick frames — proof the codec reads live traffic, not just the
   // vectors it was generated from.
   const p = parsePacket(V.control4)!;
   const frames = decodeV2All(p.frames!);
   assert.equal(frames.length, 2);
   for (const f of frames) {
-    assert.deepEqual({ set: f.cmdSet, id: f.cmdId }, { set: 0x00, id: 0x01 });
+    assert.deepEqual({ type: f.cmdType, set: f.cmdSet, id: f.cmdId },
+      { type: 0x00, set: STICK_CMD_SET, id: STICK_CMD_ID });
     const st = stickUnpack(f.payload)!;
     assert.equal(st.mask, 0);
-    assert.equal(st.valid, false);
+    assert.equal(st.fire, false);
     assert.deepEqual(st.offsets, new Array(STICK_CHANNELS).fill(0));
   }
 });

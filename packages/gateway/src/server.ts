@@ -37,7 +37,7 @@ const MIME: Record<string, string> = {
 export function startGateway(opts: GatewayOptions) {
   const link = new RobotLink(opts);
   // The 10607 carrier, when asked for. Two links, one portal: RobotLink owns the
-  // documented SDK commands + DUML telemetry, SwV2Link owns video, 40/48 pushes
+  // documented SDK commands + DUML telemetry, SwV2Link owns video and pushes
   // and the app's own stick control. Which one a drive command reaches is decided
   // per command by `actuator()` below.
   const media = opts.swV2?.enable
@@ -245,7 +245,7 @@ export function startGateway(opts: GatewayOptions) {
     clients.add(ws);
     sendJson(ws, { t: 'hello', robot: { ip: opts.robotIp, connection: opts.connection },
       // which transport a drive command lands on right now: 'sdk' (3f/21), 'swv2'
-      // (the app's 00/01 stick frame on 10607) or 'none'. It is the starting view;
+      // (the app's stick frame on 10607) or 'none'. It is the starting view;
       // every later change arrives as its own `actuation` message.
       actuation: actuator() });
     sendJson(ws, { t: 'state', ...link.state });
@@ -277,7 +277,7 @@ export function startGateway(opts: GatewayOptions) {
    *
    * The SDK session wins whenever it is up: `3f/21` and `04/0c` are the documented
    * commands and their units are exact. When it is not — which is every recent
-   * firmware, since none of them binds UDP 20020/30030 — the app's own `00/01`
+   * firmware, since none of them binds UDP 20020/30030 — the app's own stick frame
    * stick frame on 10607 is the only thing that moves the robot with nothing
    * installed on it, so the command lands there instead.
    *

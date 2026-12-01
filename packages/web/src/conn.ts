@@ -5,7 +5,7 @@
 export type TelemetryMsg = { t: 'telemetry'; subject: string; data: unknown; ts: number };
 export type StateMsg = { t: 'state' } & Record<string, unknown>;
 export type LogMsg = { t: 'log'; level: string; msg: string; ts: number };
-/** which transport a drive command rides: the SDK's 3f/21, the app's 00/01
+/** which transport a drive command rides: the SDK's 3f/21, the app's stick frame
  *  stick frame on UDP 10607, or nothing — on current firmware 'swv2' is the
  *  only wireless one and 'none' means the drive keys are dead. */
 export type Actuation = 'sdk' | 'swv2' | 'none';

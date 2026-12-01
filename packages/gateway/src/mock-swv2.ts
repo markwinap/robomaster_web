@@ -10,7 +10,7 @@
  * a seq_field it actually sent — not a copy of its own channel slot 0, which is
  * the trap.
  *
- * It also decodes the client's `00/01` stick frames and reports what they say, so
+ * It also decodes the client's stick frames and reports what they say, so
  * the control path is testable end to end. What it does NOT model is hdvt's motion
  * or its mask gate: the mock never moves, so a test asserts the bytes on the wire,
  * not the behaviour — the gate itself is hardware-measured (NOTES/14 §1.9).
@@ -20,6 +20,8 @@
  */
 import dgram from 'node:dgram';
 import {
+  STICK_CMD_ID,
+  STICK_CMD_SET,
   SWV2_LINK,
   SWV2_TYPE,
   SWV2_WINDOW,
@@ -69,7 +71,7 @@ export class MockSwV2Robot {
   /** every ack we saw: the stream counter it credited, and our highest sent one */
   ackSlots: { got: number; sentTo: number }[] = [];
   /**
-   * What the client's `00/01` frames decode to. The mock does not model hdvt's
+   * What the client's stick frames decode to. The mock does not model hdvt's
    * motion — it models the wire. If these bytes decode as a stick frame with the
    * mask engaged and the channels we asked for, a real robot would have driven,
    * because that is the only thing the robot gets to read.
@@ -123,7 +125,7 @@ export class MockSwV2Robot {
           // actuation frame doubles as the ack — so read it here rather than
           // treating every type-4 as a bare ack.
           for (const f of decodeV2All(p.frames ?? new Uint8Array(0))) {
-            if (f.cmdSet !== 0x00 || f.cmdId !== 0x01) continue;
+            if (f.cmdSet !== STICK_CMD_SET || f.cmdId !== STICK_CMD_ID) continue;
             const st = stickUnpack(f.payload);
             if (!st) continue;
             this.stickFrames++;

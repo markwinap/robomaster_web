@@ -36,7 +36,9 @@ const flag = (name: string): number | null => {
 const rotate = flag('rotate'); // deg/s about z; null = do not move the chassis
 const secs = flag('seconds') ?? 1;
 
-type Tel = { subject: string; data: Record<string, number> };
+/* the gateway forwards the parsed subject payloads, and `esc` carries arrays, so
+ * the values are scalars *or* number[] depending on the subject */
+type Tel = { subject: string; data: Record<string, number | number[]> };
 const ws = new WebSocket(url);
 const tel: Tel[] = [];
 const nacks: string[] = [];
@@ -56,11 +58,13 @@ const send = (o: Record<string, unknown>) => ws.send(JSON.stringify(o));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** newest value of a subject, which is what the portal's HUD reads too */
-const latest = (subject: string): Record<string, number> | null => {
+const latest = (subject: string): Record<string, number | number[]> | null => {
   for (let i = tel.length - 1; i >= 0; i--) if (tel[i]!.subject === subject) return tel[i]!.data;
   return null;
 };
-const f = (v: number | undefined) => (v === undefined ? '—' : v.toFixed(1));
+const f = (v: number | number[] | undefined) =>
+  (typeof v === 'number' ? v.toFixed(1) : v === undefined ? '—' : '[…]');
+const scalar = (v: number | number[] | undefined): number => (typeof v === 'number' ? v : 0);
 
 /** one step: send, wait, report what the robot says changed */
 async function step(name: string, msgs: Record<string, unknown>[], ms: number, subject: string, keys: string[]) {
@@ -118,7 +122,7 @@ if (rotate !== null && Number.isFinite(rotate)) {
     if (tel[i]!.subject === 'esc') for (const r of d.rpm as number[]) peakRpm = Math.max(peakRpm, Math.abs(r));
     if (tel[i]!.subject === 'velocity') peakVgz = Math.max(peakVgz, Math.abs(d.vgz as number));
   }
-  console.log(`  attitude yaw             ${f(a0)} -> ${f(a1)} deg (delta ${f((a1 ?? 0) - (a0 ?? 0))})`);
+  console.log(`  attitude yaw             ${f(a0)} -> ${f(a1)} deg (delta ${f(scalar(a1) - scalar(a0))})`);
   console.log(`  peak |esc rpm|           ${peakRpm}`);
   console.log(`  peak |velocity.vgz|      ${f(peakVgz)} deg/s — 0 here is the robot, not the command`);
 } else {

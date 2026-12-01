@@ -5,14 +5,14 @@
  * Why this exists: the last public firmware binds **no network SDK port at all**
  * — no UDP 20020/30030, no TCP 40921/40922 — so RobotLink's media path
  * (`armStream`) has nothing to dial. UDP 10607 is open, needs no key, and a bare
- * manage request is served 1280x720 25 fps plaintext Annex-B H.264 plus `40/48`
+ * manage request is served 1280x720 25 fps plaintext Annex-B H.264 plus VIRTUAL_BUS
  * telemetry, with nothing installed on the robot and no DJI app connected. Four
  * 20 s runs against hardware confirmed it (§1.4.1).
  *
  * It is also a **control door**, just not the SDK one: a `0x3f` RM command sent
  * here is accepted by the transport and never relayed to the mobile path, so the
  * documented command set does not work. What does work is the app's own actuation
- * frame — DUML `00/01`, a 12-byte stick payload, streamed at 50 Hz in the same
+ * frame — `SPECIAL / RM_CONTROL`, an 11-byte stick payload, streamed at 50 Hz in the same
  * type-4 packets that carry the acks (§1.9). That drives the robot with no key, no
  * SDK service, no bridge and nothing installed, which is why `drive` and
  * `gimbal_speed` in server.ts land here when the SDK session is not up.
@@ -50,8 +50,10 @@ import {
   SWV2_TYPE,
   SWV2_WINDOW,
   SwV2Session,
+  V2_CMD_TYPE,
   buildManage,
   decodeV2All,
+  isV2Ack,
   parsePacket,
   seqField,
   sticksEqual,
@@ -72,16 +74,18 @@ export interface SwV2Options {
    */
   ackHz?: number;
   /**
-   * Open the app's second link (0x71ec) and arm media there with `40/00` +
-   * `40/3f` to the media host 0x28, which returns the `c0/00` camera capability
+   * Open the app's second link (0x71ec) and arm media there with
+   * COMMON/cmd01 + RM/PRODUCT_ATTRIBUTE_GET to the media host 0x28, which returns
+   * the camera capability
    * report (model string, e.g. `W0607_1860AC01`). Purely informational: a bare
    * manage on the control link already streams (§1.4).
    */
   armMedia?: boolean;
-  /** piggyback the app's `00/01` idle stick frame on every Nth ack */
+  /** piggyback the app's idle stick frame on every Nth ack */
   pollFrames?: number;
   /**
-   * Arm the `00/01` stick stream — the app's own actuation frame — so `drive` and
+   * Arm the `SPECIAL / RM_CONTROL` stick stream — the app's own actuation frame —
+   * so `drive` and
    * `gimbalSpeed` on this link move the robot. Default true. It is the only
    * actuation path on firmware that binds no SDK port, and it needs nothing on the
    * robot side.
@@ -126,7 +130,7 @@ export interface SwV2State {
 }
 
 /**
- * The app's idle `00/01` payload: every channel centred, mask 0, valid clear.
+ * The app's idle stick payload: every channel centred, mask 0, fire clear.
  * What earlier read as a device-version poll is the stick frame at rest (§1.9) —
  * and the app never stops sending it, which is the shape a driver should copy:
  * hdvt holds a stick state that expires, so an idle stream is part of the protocol.
@@ -260,7 +264,7 @@ export class SwV2Link extends EventEmitter {
     if (this.driveEnabled) {
       this.stickTick = 0;
       this.stickTimer = setInterval(() => this.sendStick(), Math.round(1000 / this.stickHz));
-      this.log('info', `stick stream armed: 00/01 at ${this.stickHz} Hz driving, `
+      this.log('info', `stick stream armed: SPECIAL/RM_CONTROL at ${this.stickHz} Hz driving, `
         + `${this.stickIdleHz} Hz at rest, mask ${this.stickMask} (the actuation gate)`);
     }
     if (this.opts.armMedia) this.armMedia();
@@ -275,17 +279,22 @@ export class SwV2Link extends EventEmitter {
   }
 
   /**
-   * Arm the media host the way the app does: `40/00` payload 01 and `40/3f`
-   * payload fe00 to receiver 0x28 on type-5, on the media link's own counters.
-   * The `c0/00` reply is the camera capability report. Not required for video.
+   * Arm the media host the way the app does: `COMMON/cmd01` (the camera buffer
+   * name) and `RM/PRODUCT_ATTRIBUTE_GET` (the serial), both cmd_type REQ_ACK to
+   * receiver 0x28 on type-5, on the media link's own counters. The `ACK` replies
+   * are the camera capability report. Not required for video.
    */
   private armMedia(): void {
     const s = this.session;
     if (!s) return;
     const manage = buildManage(SWV2_LINK_ALT, seqField(0x1234));
     this.send(manage);
-    for (const [cmdId, payload] of [[0x00, new Uint8Array([1])], [0x3f, Uint8Array.from([0xfe, 0x00])]] as const) {
-      this.send(s.request(0x40, cmdId, payload, { receiver: 0x28, reliable: true, linkId: SWV2_LINK_ALT }));
+    for (const [cmdSet, cmdId, payload] of [
+      [0x00, 0x01, new Uint8Array(0)],
+      [0x3f, 0xfe, Uint8Array.from([0x00])],
+    ] as const) {
+      this.send(s.request(cmdSet, cmdId, payload,
+        { receiver: 0x28, reliable: true, linkId: SWV2_LINK_ALT, cmdType: V2_CMD_TYPE.REQ_ACK }));
     }
   }
 
@@ -300,7 +309,7 @@ export class SwV2Link extends EventEmitter {
     if (!s?.open) return;
     this.polls++;
     if (!this.driveEnabled && this.polls % this.pollFrames === 0) {
-      // the app's 1 Hz `00/01` at-rest frame, riding the same type-4. With the
+      // the app's 1 Hz at-rest stick frame, riding the same type-4. With the
       // stick stream armed this is redundant — the stream sends this exact frame
       // at its idle rate — and every extra ack is extra video bandwidth.
       this.send(s.stickPacket(AT_REST, { mask: 0 }));
@@ -453,15 +462,20 @@ export class SwV2Link extends EventEmitter {
   private onFrames(p: SwV2Packet): void {
     if (!p.frames?.length) return;
     for (const f of decodeV2All(p.frames)) {
-      if (f.cmdSet === 0xc0 && f.cmdId === 0x00) {
-        const model = asciiRun(f.payload, 4);
+      // ACK reply to our COMMON/cmd01 arm request: the camera buffer name, at
+      // payload offset 2 behind a u8 length byte
+      if (isV2Ack(f) && f.cmdSet === 0x00 && f.cmdId === 0x01) {
+        const model = asciiRun(f.payload, 2);
         if (model) {
           this.state.cameraModel = model;
           this.emit('state', { ...this.state });
           this.log('info', `camera capability: ${model}`);
         }
       }
-      this.emit('duml', { dir: 'rx', set: f.cmdSet, id: f.cmdId, sender: f.sender, receiver: f.receiver, frame: f });
+      this.emit('duml', {
+        dir: 'rx', type: f.cmdType, set: f.cmdSet, id: f.cmdId,
+        sender: f.sender, receiver: f.receiver, frame: f,
+      });
     }
   }
 
@@ -553,8 +567,8 @@ export function findParamStart(b: Uint8Array): number {
   return -1;
 }
 
-/** First printable ASCII run after `skip` bytes — the `c0/00` model string and
- *  the `00/3f` buffer names. The 4-byte binary header before the model can end on
+/** First printable ASCII run after `skip` bytes — the COMMON/cmd01 buffer name
+ *  and the RM/PRODUCT_ATTRIBUTE_GET serial. The binary header before the name can end on
  *  a byte that happens to be printable (`0x58` = 'X'), so skipping it matters. */
 export function asciiRun(b: Uint8Array, skip = 0, min = 4): string | null {
   let run = '';

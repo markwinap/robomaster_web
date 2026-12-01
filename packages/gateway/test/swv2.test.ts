@@ -130,8 +130,8 @@ test('findParamStart skips an undecodable mid-GOP head', () => {
   assert.equal(findParamStart(unhex('0000000167420029')), 0);
 });
 
-test('asciiRun reads the c0/00 camera model past its binary header', () => {
-  // byte-exact c0/00 payload body from the capture (NOTES/14 §1.4)
+test('asciiRun reads the camera buffer name past its binary header', () => {
+  // byte-exact COMMON/cmd01 ACK payload body from the capture (NOTES/14 §1.4)
   const payload = unhex('0100125857303630375f31383630414330310003090b0003090b000100008000');
   assert.equal(asciiRun(payload, 4), 'W0607_1860AC01');
   assert.equal(asciiRun(payload), 'XW0607_1860AC01', 'without the skip, header byte 0x58 leaks in');
@@ -230,7 +230,7 @@ test('sw_v2 reports the stream-counter gap that is the only sign of lost video b
 });
 
 /**
- * The control path: the link streams the app's own `00/01` stick frame, so the
+ * The control path: the link streams the app's own stick frame, so the
  * robot is driven with no SDK service and nothing installed on it (NOTES/14 §1.9).
  *
  * What this proves is the wire, not the motion — the mock never moves, and it does
@@ -239,8 +239,8 @@ test('sw_v2 reports the stream-counter gap that is the only sign of lost video b
  * codec's encoding of ch1=+660, ch6=-660 at mask 3, i.e. full forward plus full
  * clockwise yaw.
  */
-const STICK_DRIVE_HEX = '040300a4340001084000b225';
-const STICK_REST_HEX = '040000042000010840000210';
+const STICK_DRIVE_HEX = '0300a4340001084000b205';
+const STICK_REST_HEX = '0000042000010840000210';
 /** decoded offsets → the sparse channel set an encoder was handed */
 const deflected = (offsets: number[]) =>
   Object.fromEntries([...offsets.entries()].filter(([, v]) => v)) as Record<number, number>;
@@ -264,7 +264,7 @@ test('the link streams the app’s stick frame, and it doubles as the flow-contr
   assert.deepEqual([...robot.stickSenders], [0x02], 'from the mobile packid');
   assert.deepEqual([...robot.stickReceivers], [0x09], 'to dji_hdvt_uav, the process that actuates');
   assert.equal(robot.lastStick!.mask, 3, 'both sticks engaged — the gate that can never ignore a channel');
-  assert.equal(robot.lastStick!.valid, true);
+  assert.equal(robot.lastStick!.fire, false, 'the fire button stays clear — driving is not shooting');
   assert.equal(robot.lastStick!.offsets[1], 660, 'ch1 forward');
   assert.equal(robot.lastStick!.offsets[6], -660, 'ch6 is clockwise-positive, so a CCW command goes out negative');
   assert.equal(Buffer.from(stickPack(deflected(robot.lastStick!.offsets), 3))

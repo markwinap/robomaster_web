@@ -29,8 +29,9 @@
  * build binds no SDK port at all — no UDP 20020/30030, no TCP 40921/40922 — so the
  * documented media path has nothing to dial and the documented commands have
  * nowhere to go. UDP 10607 (the DJI app's own `sw_v2_proto` transport) is open and
- * keyless: a bare manage handshake serves 720p H.264 plus 40/48 telemetry, and the
- * app's own `00/01` stick frame drives the chassis and gimbal — nothing installed
+ * keyless: a bare manage handshake serves 720p H.264 plus VIRTUAL_BUS telemetry,
+ * and the app's own `SPECIAL / RM_CONTROL` stick frame drives the chassis and
+ * gimbal — nothing installed
  * on the robot, no key, no SDK service. So --swv2 alone is a complete setup.
  *   --swv2-ack <hz>   ack rate, the bandwidth throttle: 1 ≈ 1.0 Mbit/s,
  *                     10 ≈ 2.0 Mbit/s, both at 25 fps (measured on hardware)

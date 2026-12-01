@@ -1,21 +1,33 @@
 #!/usr/bin/env python3
-"""Regenerate fixtures/stick-golden.txt from the research repo's verified codec.
+"""Regenerate the sw_v2 golden fixtures from the research repo's verified codec.
 
-    python3 packages/core/test/gen_golden_stick.py [path-to-dji_robomaster_re]
+    python3 packages/core/test/gen_golden_stick.py [path-to-dji_robomaster_re] [capture.pcap]
+
+The capture is a dev-time input, not a committed artifact; stick-golden.txt is
+regenerable without one, v2-golden.txt is not.
 
 The authority is `tools/sw_v2_client.py` in dji_robomaster_re: its stick codec
-round-trips 6 131 of 6 131 `00/01` frames captured from the official app against
-a real S1 (NOTES/14 §1.9). This file exists so the TypeScript port is pinned to
-those same bytes rather than to a re-reading of the spec — the same arrangement
-as robomaster_3ds/tests/gen_golden_swv2.py.
+round-trips 2 322 of 2 322 `SPECIAL / RM_CONTROL` frames captured from the
+official app driving a real S1 (NOTES/14 §1.9). These files exist so the
+TypeScript port is pinned to those same bytes rather than to a re-reading of the
+spec — the same arrangement as robomaster_3ds/tests/gen_golden_swv2.py.
 
-One line per case, tab separated:
+fixtures/stick-golden.txt — one line per case, tab separated:
 
-    name  offsets  hex  mask  valid
+    name  offsets  hex  mask  fire
 
 `offsets` is the channel set that was encoded (`-` when every channel is
-centred), `mask`/`valid` are the forced gate settings, `-` meaning "derived from
-the offsets, as the app does".
+centred), `mask`/`fire` are the forced settings, `-` meaning "derived from the
+offsets, as the app does".
+
+fixtures/v2-golden.txt — one line per frame, tab separated:
+
+    name  hex
+
+Real DUML v2 frames lifted straight out of a capture, one per command the app
+actually used.  The test decodes each and re-encodes it, so the 10-bit length,
+the header crc8 and the three id bytes are pinned to bytes a robot put on the
+wire — not to our reading of them.
 """
 import random
 import sys
@@ -25,39 +37,44 @@ REPO = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().pare
 sys.path.insert(0, str(REPO / "tools"))
 try:
     import sw_v2_client as S
+    import pcap_cmds as P
 except ImportError:
     raise SystemExit(f"cannot import sw_v2_client from {REPO}/tools — pass the research repo path")
 
-CASES: list[tuple[str, dict[int, int], int | None, bool | None]] = [
+CASES: list[tuple[str, dict[int, int], int | None, bool]] = [
     # the app's own at-rest frame, and the four single-axis extremes that were
     # each driven on hardware to establish the channel map
-    ("AT_REST", {}, None, None),
-    ("FWD_FULL", {1: 660}, None, None),
-    ("BACK_FULL", {1: -660}, None, None),
-    ("LEFT_FULL", {0: 660}, None, None),
-    ("RIGHT_FULL", {0: -660}, None, None),
-    ("PITCH_UP_FULL", {4: 660}, None, None),
-    ("PITCH_DOWN_FULL", {4: -660}, None, None),
-    ("YAW_CW_FULL", {6: 660}, None, None),
-    ("YAW_CCW_FULL", {6: -660}, None, None),
+    ("AT_REST", {}, None, False),
+    ("FWD_FULL", {1: 660}, None, False),
+    ("BACK_FULL", {1: -660}, None, False),
+    ("LEFT_FULL", {0: 660}, None, False),
+    ("RIGHT_FULL", {0: -660}, None, False),
+    ("PITCH_UP_FULL", {4: 660}, None, False),
+    ("PITCH_DOWN_FULL", {4: -660}, None, False),
+    ("YAW_CW_FULL", {6: 660}, None, False),
+    ("YAW_CCW_FULL", {6: -660}, None, False),
     # the gate table: a deflected channel under every mask setting. These are the
     # six runs that proved the mask is the actuation gate, not a status field.
-    ("GATE_CH1_MASK0", {1: 660}, 0, None),
-    ("GATE_CH1_MASK1", {1: 660}, 1, None),
-    ("GATE_CH1_MASK2", {1: 660}, 2, None),
-    ("GATE_CH1_MASK3", {1: 660}, 3, None),
-    ("GATE_CH6_MASK0", {6: 660}, 0, None),
-    ("GATE_CH6_MASK1", {6: 660}, 1, None),
-    ("GATE_CH6_MASK2", {6: 660}, 2, None),
-    ("GATE_CH6_MASK3", {6: 660}, 3, None),
-    ("GATE_NO_VALID", {1: 660}, None, False),
-    ("VALID_FORCED_AT_REST", {}, 0, True),  # never seen on the wire; pins the bit as independent
+    ("GATE_CH1_MASK0", {1: 660}, 0, False),
+    ("GATE_CH1_MASK1", {1: 660}, 1, False),
+    ("GATE_CH1_MASK2", {1: 660}, 2, False),
+    ("GATE_CH1_MASK3", {1: 660}, 3, False),
+    ("GATE_CH6_MASK0", {6: 660}, 0, False),
+    ("GATE_CH6_MASK1", {6: 660}, 1, False),
+    ("GATE_CH6_MASK2", {6: 660}, 2, False),
+    ("GATE_CH6_MASK3", {6: 660}, 3, False),
+    # bit 85 is the fire button: the app sets it on the right stick, and 101 of
+    # the 155 captured fire frames have every channel centred, so the bit is
+    # independent of both the mask and the channels.
+    ("FIRE_AT_REST", {}, 0, True),
+    ("FIRE_RIGHT_STICK", {4: 300, 6: -120}, 2, True),
+    ("FIRE_WHILE_DRIVING", {0: -300, 1: 400, 4: -120, 6: 250}, 3, True),
     # combined drive commands, the shape a driver actually sends
-    ("DRIVE_MIX", {0: -300, 1: 400, 4: -120, 6: 250}, None, None),
-    ("DRIVE_MIX_MASK3", {0: -300, 1: 400, 4: -120, 6: 250}, 3, None),
-    ("DRIVE_HALF", {1: 330, 6: -330}, None, None),
-    ("CORNER", {0: 660, 1: 660}, None, None),
-    ("EVERY_AXIS", {0: -660, 1: 660, 2: -660, 3: 660, 4: -660, 5: 660, 6: -660}, None, None),
+    ("DRIVE_MIX", {0: -300, 1: 400, 4: -120, 6: 250}, None, False),
+    ("DRIVE_MIX_MASK3", {0: -300, 1: 400, 4: -120, 6: 250}, 3, False),
+    ("DRIVE_HALF", {1: 330, 6: -330}, None, False),
+    ("CORNER", {0: 660, 1: 660}, None, False),
+    ("EVERY_AXIS", {0: -660, 1: 660, 2: -660, 3: 660, 4: -660, 5: 660, 6: -660}, None, False),
 ]
 
 # Every case is inside the app's measured travel, because that is the whole
@@ -69,20 +86,65 @@ CASES: list[tuple[str, dict[int, int], int | None, bool | None]] = [
 rng = random.Random(20261201)
 for i in range(40):
     chans = {k: rng.randint(-660, 660) for k in range(7) if rng.random() < 0.6}
-    CASES.append((f"SWEEP{i:02d}", chans, rng.choice([None, 0, 1, 2, 3]), None))
+    CASES.append((f"SWEEP{i:02d}", chans, rng.choice([None, 0, 1, 2, 3]), i % 7 == 3))
 
-out = Path(__file__).resolve().parent / "fixtures" / "stick-golden.txt"
-out.parent.mkdir(exist_ok=True)
+HERE = Path(__file__).resolve().parent
+(HERE / "fixtures").mkdir(exist_ok=True)
+
+out = HERE / "fixtures" / "stick-golden.txt"
 lines = [
     "# generated by gen_golden_stick.py from dji_robomaster_re/tools/sw_v2_client.py —",
-    "# the codec verified against 6131 captured 00/01 frames. Do not hand-edit.",
+    "# the codec verified against 2322 captured SPECIAL/RM_CONTROL frames.",
+    "# Do not hand-edit.",
 ]
-for name, chans, mask, valid in CASES:
-    pay = S.build_stick_payload(chans, mask, valid)
+for name, chans, mask, fire in CASES:
+    pay = S.build_stick_payload(chans, mask, fire)
     got = S.parse_stick_payload(pay)
     offs = "-"
     if any(v for v in got["offsets"].values()):
         offs = ",".join(f"{k}={v}" for k, v in sorted(got["offsets"].items()) if v)
-    lines.append(f"{name}\t{offs}\t{pay.hex()}\t{got['mask']}\t{int(got['valid'])}")
+    lines.append(f"{name}\t{offs}\t{pay.hex()}\t{got['mask']}\t{int(got['fire'])}")
 out.write_text("\n".join(lines) + "\n")
 print(f"{out}: {len(CASES)} cases")
+
+# ---------------------------------------------------------------- v2 frame wire
+# Real frames, one per command the app used, so encodeV2/decodeV2All are pinned to
+# the bytes a robot put on the wire: the 10-bit length, the crc8 over bytes 0..2
+# and the cmd_type/cmd_set/cmd_id triple all come for free.
+CAPTURE = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(
+    "/private/var/folders/q0/21jqy8r936d2dzdkn3ynm8fr0000gn/T/opencode/app_all.pcap")
+if not CAPTURE.is_file():
+    print(f"{CAPTURE} missing — pass the capture as argv[2]; v2-golden.txt not regenerated")
+    raise SystemExit(0)
+
+seen: dict[tuple[int, int, int], str] = {}
+for _src, _sport, _dst, _dport, pay in P.udp_payloads(str(CAPTURE)):
+    pkt = S.parse_packet(pay)
+    if not pkt or not pkt["frames"]:
+        continue
+    buf, i = pkt["frames"], 0
+    while i < len(buf):
+        got = list(S.parse_frames(buf[i:]))
+        if not got:
+            break
+        for fr, used in got:
+            raw = buf[i:i + used]
+            key = (fr["cmd_type"], fr["cmd_set"], fr["cmd_id"])
+            rebuilt = S.build_frame(fr["cmd_set"], fr["cmd_id"], fr["payload"], src=fr["from"],
+                                    dst=fr["to"], seq=fr["seq"], cmd_type=fr["cmd_type"])
+            # only pin frames we can reproduce exactly, and keep the file readable
+            if key not in seen and rebuilt == raw and fr["len_ok"] and fr["crc8_ok"] \
+                    and fr["crc_ok"] and len(raw) <= 120:
+                seen[key] = raw.hex()
+            i += used
+
+out = HERE / "fixtures" / "v2-golden.txt"
+lines = [
+    "# generated by gen_golden_stick.py: real DUML v2 frames from an app session,",
+    "# one per (cmd_type, cmd_set, cmd_id). Re-encoding each must be byte-exact.",
+    "# Do not hand-edit.",
+]
+for (ct, cs, cid), hexstr in sorted(seen.items()):
+    lines.append(f"type{ct:02x}_set{cs:02x}_id{cid:02x}\t{hexstr}")
+out.write_text("\n".join(lines) + "\n")
+print(f"{out}: {len(seen)} frames")

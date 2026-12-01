@@ -27,21 +27,25 @@
  * accepted by the transport (no NAK, telemetry keeps flowing) and never answered
  * — checked against receivers 0x09, 0x01, 0x28, 0xa9, 0x07 and 0x03. So the
  * documented command set (`3f/21` velocity, `04/0c` gimbal speed, …) does not
- * work here, and neither does anything else in that family.
+ * work here, and neither does anything else in that family. The exception is the
+ * stick command below, which is answered and actuates: it is addressed to the
+ * video encoder host (0x09), not to the flight-controller hosts.
  *
  * What it IS: the app's own control channel, and the app actuates the robot with
- * one frame — DUML `00/01`, a 12-byte stick payload (§1.9, `stickPack` below).
- * That is keyless, needs no SDK service, no bridge and nothing installed on the
- * robot, and it rides the same session as the video: a stick frame is a type-4
- * packet, so at 50 Hz it doubles as the flow-control ack. Verified on hardware —
- * the robot drives off a bare manage handshake plus stick frames.
+ * one frame — `SPECIAL / RM_CONTROL` (cmd_set 0x01, cmd_id 0x04), an 11-byte stick
+ * payload (§1.9, `stickPack` below). That is keyless, needs no SDK service, no
+ * bridge and nothing installed on the robot, and it rides the same session as the
+ * video: a stick frame is a type-4 packet, so at 50 Hz it doubles as the
+ * flow-control ack. Verified on hardware — the robot drives off a bare manage
+ * handshake plus stick frames. It is also a *documented* command: the SDK that
+ * ships on the robot names it `DUSS_MB_CMD_SPECIAL_RM_CONTROL`.
  *
  * This module is pure: builders, parsers, the stick codec and the counter/ack
  * state machine, with no I/O, so the flow-control rule and the stick packing are
  * unit-testable byte-for-byte. The carrier lives in the gateway
  * (`SwV2Link`).
  */
-import { crc16 } from './crc.ts';
+import { crc16, crc8 } from './crc.ts';
 
 /** The one port this transport lives on. */
 export const SWV2_PORT = 10607;
@@ -368,37 +372,64 @@ export function parsePacket(raw: Uint8Array): SwV2Packet | null {
 
 /**
  * DUML **v2** frame, the payload class this transport carries — distinct from
- * the v1 layout in frame.ts: no crc8, no attri byte, and a single length byte.
+ * the v1 layout in frame.ts by its 10-bit length, its header crc8, and its
+ * three-byte command id.
+ *
+ * The layout is not a guess: the Python SDK that ships on the robot builds these
+ * frames itself (`dji_sdk_src/robomaster/duss_event_msg.py:113`), and all 4 199
+ * frames of a real app session match it byte-for-byte, crc8 included.  Getting
+ * bytes 2 and 3 wrong is what makes this command set look app-proprietary, so
+ * every field is spelled out:
  *
  *  0x00 0x55        SOF
- *  0x01 len         total frame length incl. crc16, = 12 + len(payload)
- *  0x02 0x04        proto
- *  0x03 flags       v1's attri: bit 7 is_ack, bits 4..5 need-ack
+ *  0x01 len_lo      \  10-bit total frame length incl. crc16, = 13 + len(payload)
+ *  0x02 len_hi      /  bit 2 of 0x02 is bit 8 of the length; bit 3 is a marker
+ *                       set on every frame ever captured, which is why this byte
+ *                       always reads 0x04 under 256 bytes.  It is NOT a
+ *                       protocol/version field.
+ *  0x03 crc8        CRC-8 over bytes 0..2 only (same table as v1: reflected
+ *                       0x8c, init 0x77).  NOT flags — it is what a decoder
+ *                       should check first.
  *  0x04 sender      host id (0x02 = mobile, 0x09 = dji_hdvt_uav, 0x28 = media)
  *  0x05 receiver
  *  0x06 seq u16le
- *  0x08 cmd_set
- *  0x09 cmd_id
- *  0x0a payload
+ *  0x08 cmd_type    0x00 REQ | 0x40 REQ+want-ack | 0x80 ACK | 0xc0 ACK+want-ack
+ *  0x09 cmd_set     0x00 COMMON, 0x01 SPECIAL, 0x02 CAMERA, 0x07 WIFI,
+ *                       0x0a VISION, 0x3f RM, 0x48 VIRTUAL_BUS, …
+ *  0x0a cmd_id      the command within that set
+ *  0x0b payload
  *  -2 crc16 le      same CRC-16 as v1 (reflected 0x1021, init 0x3692)
+ *
+ * The three id bytes are the whole story of this protocol: what earlier notes
+ * called "`00/01`" or "`40/3f`" was reading (cmd_type, cmd_set) and dropping
+ * cmd_id.  Read correctly, the app's traffic *is* the documented SDK command set —
+ * the stick frame is SPECIAL/0x04 `RM_CONTROL`, the 1 Hz keepalive is RM/0x04,
+ * telemetry pushes are RM/0x12 and RM/0xa5, and so on.  `tools/pcap_cmds.py` in
+ * dji_robomaster_re names a whole capture this way.
  */
 export interface V2Frame {
   sender: number;
   receiver: number;
   seq: number;
-  flags: number;
+  cmdType: number;
   cmdSet: number;
   cmdId: number;
   payload: Uint8Array;
 }
 
-export const V2_PROTO = 0x04;
-export const V2_HDR_LEN = 10;
-/** Replies set bit 7; the request's own flags are echoed below it. */
-export const V2_FLAG_ACK = 0x80;
+/** Byte 0x02 bit 3: set on every frame in every capture, so it reads as a constant. */
+export const V2_LEN_MARKER = 0x04;
+export const V2_HDR_LEN = 11;
+/** cmd_type values: bit 6 asks for an ack, bit 7 says this frame *is* one. */
+export const V2_CMD_TYPE = {
+  REQ: 0x00,
+  REQ_ACK: 0x40,
+  ACK: 0x80,
+  ACK_ACK: 0xc0,
+} as const;
 
 export function isV2Ack(f: V2Frame): boolean {
-  return (f.flags & V2_FLAG_ACK) !== 0;
+  return (f.cmdType & 0x80) !== 0;
 }
 
 export function encodeV2(f: V2Frame): Uint8Array {
@@ -406,14 +437,15 @@ export function encodeV2(f: V2Frame): Uint8Array {
   const buf = new Uint8Array(len);
   buf[0] = 0x55;
   buf[1] = len & 0xff;
-  buf[2] = V2_PROTO;
-  buf[3] = f.flags;
+  buf[2] = ((len >>> 8) & 0x03) | V2_LEN_MARKER;
+  buf[3] = crc8(buf, 0, 3);
   buf[4] = f.sender;
   buf[5] = f.receiver;
   buf[6] = f.seq & 0xff;
   buf[7] = (f.seq >>> 8) & 0xff;
-  buf[8] = f.cmdSet;
-  buf[9] = f.cmdId;
+  buf[8] = f.cmdType;
+  buf[9] = f.cmdSet;
+  buf[10] = f.cmdId;
   buf.set(f.payload, V2_HDR_LEN);
   const c = crc16(buf, 0, len - 2);
   buf[len - 2] = c & 0xff;
@@ -427,18 +459,19 @@ export function decodeV2All(buf: Uint8Array): V2Frame[] {
   let i = 0;
   while (i + 4 <= buf.length) {
     if (buf[i] !== 0x55) break;
-    const len = buf[i + 1]!;
+    const len = buf[i + 1]! | ((buf[i + 2]! & 0x03) << 8);
     if (len < V2_HDR_LEN + 2 || i + len > buf.length) break;
     const frame = buf.subarray(i, i + len);
     const want = frame[len - 2]! | (frame[len - 1]! << 8);
+    if (crc8(frame, 0, 3) !== frame[3]!) break;
     if (crc16(frame, 0, len - 2) !== want) break;
     out.push({
       sender: frame[4]!,
       receiver: frame[5]!,
       seq: frame[6]! | (frame[7]! << 8),
-      flags: frame[3]!,
-      cmdSet: frame[8]!,
-      cmdId: frame[9]!,
+      cmdType: frame[8]!,
+      cmdSet: frame[9]!,
+      cmdId: frame[10]!,
       payload: frame.subarray(V2_HDR_LEN, len - 2),
     });
     i += len;
@@ -447,22 +480,27 @@ export function decodeV2All(buf: Uint8Array): V2Frame[] {
 }
 
 /**
- * The actuation frame: DUML `00/01`, flags 0x20, mobile 0x02 → hdvt 0x09, in a
+ * The actuation frame: `SPECIAL / RM_CONTROL` (cmd_set 0x01, cmd_id 0x04 =
+ * `DUSS_MB_CMD_SPECIAL_RM_CONTROL`), cmd_type REQ, mobile 0x02 → hdvt 0x09, in a
  * **type-4** packet, one frame per stick sample — ~50 Hz while driving, ~11 Hz
- * idle (measured over 6 131 captured frames, 22.6 Hz average). The payload is
- * exactly 12 bytes, a 96-bit little-endian bitfield (NOTES/14 §1.9):
+ * idle (measured over 2 322 captured frames, 22.6 Hz average). The payload is
+ * exactly 11 bytes, an 88-bit little-endian bitfield (NOTES/14 §1.9):
  *
- *   bit 0..15    u16: bit 2 always set; bits 8-9 = the engaged-stick mask
- *   bit 16+11k   channel k, 11 bits, LSB-first, k = 0..6, centre 1024
- *   bit 93       valid: set whenever the mask is non-zero, never at mask 0
- *   bit 94..95   always zero
+ *   bit 0..1     the engaged-stick mask (see STICK_MASK_* below)
+ *   bit 8+11k    channel k, 11 bits, LSB-first, k = 0..6, centre 1024
+ *   bit 85       fire trigger: set only while the app's fire button is held
+ *   bit 86..87   always zero
  *
- * 16 + 7*11 + 3 = 96 bits, which is why the idle constant
- * `040000042000010840000210` has its set bits at 2, 26, 37, 48, 59, 70, 81, 92 —
+ * 2 + 6 spare + 7*11 = 88 bits, which is why the idle constant
+ * `0000042000010840000210` has its set bits at 18, 29, 40, 51, 62, 73, 84 —
  * an arithmetic progression step 11, each one the bit-10 of a channel. That is
  * SBUS channel packing, and it matches hdvt's own packer (`FUN_00035e68` builds
  * `(v & 0x7ff) << 0xb` words), so the app sends a compact RC frame and hdvt turns
  * it into chassis and gimbal motion itself.
+ *
+ * The command id matters: earlier notes called this frame "`00/01`", which was
+ * reading (cmd_type, cmd_set) and dropping cmd_id. It is a documented SDK command
+ * that the SDK on the robot names, not an app-private one.
  *
  * **The mask is the actuation gate**, not a status field. Six forced-mask runs
  * judged on telemetry spread: ch1 at mask 0 is dead flat, ch1 at mask 2 (the
@@ -482,8 +520,19 @@ export function decodeV2All(buf: Uint8Array): V2Frame[] {
  *
  * There is no gimbal-yaw channel: the app turns the head by rotating the
  * chassis, which is why ch6 is a chassis axis.
+ *
+ * **Bit 85 is the fire button**, which is how the app shoots without sending any
+ * shoot command.  Across two app captures: the 323 stick frames of a drive with no
+ * firing contain zero bit-85 frames and the robot pushes zero `RM/SHOOT_EVENT`; the
+ * 2 322-frame capture that fired contains 155 bit-85 frames in 9 runs and 16
+ * `RM/SHOOT_EVENT` (0x3f/0x50, payload `0000803f0100`) pushed back by the robot.
+ * 141 of the 155 sit on mask 2 — the right stick, where the app's fire button is —
+ * and 101 have every channel centred, i.e. the button pressed with no stick
+ * deflection.  `RM/SHOOT_CMD` (0x3f/0x51), the SDK's own shoot command, is sent
+ * **zero** times by the app.  Correlation is exact in both directions; one live
+ * test is still owed before depending on it.
  */
-export const STICK_PAYLOAD_LEN = 12;
+export const STICK_PAYLOAD_LEN = 11;
 export const STICK_CENTRE = 1024;
 /** Measured app travel, so an offset beyond it is something the robot never saw. */
 export const STICK_TRAVEL = 660;
@@ -491,6 +540,9 @@ export const STICK_CHANNELS = 7;
 export const STICK_MASK_TRANSLATE = 1; // bit0: ch0/ch1 held
 export const STICK_MASK_TURRET = 2; // bit1: ch4/ch6 held
 export const STICK_MASK_ALL = 3;
+/** The command this payload rides: SPECIAL / RM_CONTROL. */
+export const STICK_CMD_SET = 0x01;
+export const STICK_CMD_ID = 0x04;
 /** Send rates the app itself uses for this frame. */
 export const STICK_HZ_ACTIVE = 50;
 export const STICK_HZ_IDLE = 11;
@@ -499,16 +551,17 @@ function unhex(h: string): Uint8Array {
   return Uint8Array.from(h.match(/../g)!.map((x) => parseInt(x, 16)));
 }
 
-/** The app's idle constant: every channel centred, mask 0, valid clear. */
-export const STICK_IDLE: Uint8Array = unhex('040000042000010840000210');
+/** The app's idle constant: every channel centred, mask 0, fire clear. */
+export const STICK_IDLE: Uint8Array = unhex('0000042000010840000210');
 
 /** Channel offsets from centre, signed. Sparse: absent or 0 sits at centre. */
 export type StickChannels = Record<number, number>;
 
 export interface StickFrame {
   mask: number;
-  valid: boolean;
-  /** bits 94-95, zero on every captured frame */
+  /** bit 85 — the app's fire button */
+  fire: boolean;
+  /** bits 86-87, zero on every captured frame */
   spare: number;
   /** offsets from centre, index = channel */
   offsets: number[];
@@ -523,31 +576,30 @@ export function stickMaskOf(ch: StickChannels): number {
 }
 
 /**
- * Encode a 12-byte `00/01` stick payload.
+ * Encode an 11-byte SPECIAL/RM_CONTROL stick payload.
  *
  * `mask` defaults to whatever the offsets imply (what the app does); pass
  * `STICK_MASK_ALL` to hold both sticks engaged, which is what a driver should
  * send — hdvt reads the mask, and mask 3 means no channel is ever gated off.
- * `valid` defaults to `mask !== 0`: never set on a mask-0 frame in 6 131
- * captured frames.
+ * `fire` is bit 85 and defaults to false: the app only sets it while its fire
+ * button is held.
  *
  * Offsets are clamped to ±STICK_TRAVEL, deliberately: the wire field is 11 bits,
  * so an unclamped offset wraps through the field and comes out as a deflection in
  * the opposite direction — 2000 becomes a reverse command.
  */
-export function stickPack(ch: StickChannels, mask: number | null = null, valid: boolean | null = null): Uint8Array {
+export function stickPack(ch: StickChannels, mask: number | null = null, fire = false): Uint8Array {
   const m = mask === null ? stickMaskOf(ch) : mask & 3;
-  const v = valid === null ? m !== 0 : valid;
-  let bits = 0x0004n | (BigInt(m) << 8n);
+  let bits = BigInt(m);
   for (let k = 0; k < STICK_CHANNELS; k++) {
     const want = ch[k] ?? 0;
     const off = Math.max(-STICK_TRAVEL, Math.min(STICK_TRAVEL, Math.round(want)));
-    bits |= (BigInt(STICK_CENTRE + off) & 0x7ffn) << (16n + BigInt(11 * k)); // 11-bit field
+    bits |= (BigInt(STICK_CENTRE + off) & 0x7ffn) << (8n + BigInt(11 * k)); // 11-bit field
   }
-  if (v) bits |= 1n << 93n;
+  if (fire) bits |= 1n << 85n;
   const out = new Uint8Array(STICK_PAYLOAD_LEN);
-  // little-endian: byte 0 holds bits 0..7. The idle constant starts `04 00`, and
-  // the field's shape (bit 2 set, then the channel bits) is only readable this way.
+  // little-endian: byte 0 holds bits 0..7. The idle constant starts `00 00 04`,
+  // and the field's shape (mask, then the channel bits) is only readable this way.
   for (let i = 0; i < STICK_PAYLOAD_LEN; i++) {
     out[i] = Number(bits & 0xffn);
     bits >>= 8n;
@@ -555,7 +607,7 @@ export function stickPack(ch: StickChannels, mask: number | null = null, valid: 
   return out;
 }
 
-/** Decode a `00/01` payload, or null when it is not one (length is the test). */
+/** Decode a SPECIAL/RM_CONTROL payload, or null when it is not one (length is the test). */
 export function stickUnpack(payload: Uint8Array): StickFrame | null {
   if (payload.length !== STICK_PAYLOAD_LEN) return null;
   let bits = 0n;
@@ -564,11 +616,11 @@ export function stickUnpack(payload: Uint8Array): StickFrame | null {
   for (let k = 0; k < STICK_CHANNELS; k++)
     // 0x7ff, not a wider mask: reading past bit 10 of a channel pulls in the next
     // channel's low bits, which is how a centred channel reports a deflection
-    offsets.push(Number((bits >> BigInt(16 + 11 * k)) & 0x7ffn) - STICK_CENTRE);
+    offsets.push(Number((bits >> BigInt(8 + 11 * k)) & 0x7ffn) - STICK_CENTRE);
   return {
-    mask: Number((bits >> 8n) & 3n),
-    valid: ((bits >> 93n) & 1n) === 1n,
-    spare: Number((bits >> 94n) & 3n),
+    mask: Number(bits & 3n),
+    fire: ((bits >> 85n) & 1n) === 1n,
+    spare: Number((bits >> 86n) & 3n),
     offsets,
   };
 }
@@ -720,14 +772,18 @@ export class SwV2Session {
    * Carry a DUML v2 request to the robot. The app puts ordinary requests in
    * type-4 packets with header seq_field 0 and the channel slots as above;
    * type-5 is rarer (62 of 26 336 packets) and carries the buffer-name traffic.
+   *
+   * `cmdType` defaults to REQ_ACK (0x40) — what the app uses for everything it
+   * expects an answer to. The stick frame is the exception: it is plain REQ.
    */
   request(cmdSet: number, cmdId: number, payload: Uint8Array = new Uint8Array(0),
-          opts: { receiver?: number; sender?: number; reliable?: boolean; linkId?: number } = {}): Uint8Array {
+          opts: { receiver?: number; sender?: number; reliable?: boolean; linkId?: number;
+                  cmdType?: number } = {}): Uint8Array {
     const frame = encodeV2({
       sender: opts.sender ?? 0x02,
       receiver: opts.receiver ?? 0x09,
       seq: this.frameSeq++ & 0xffff,
-      flags: 0x20,
+      cmdType: opts.cmdType ?? V2_CMD_TYPE.REQ_ACK,
       cmdSet,
       cmdId,
       payload,
@@ -745,18 +801,20 @@ export class SwV2Session {
   }
 
   /**
-   * One stick sample on the wire: `00/01` in a type-4 packet, the same shape the
-   * official app sends — header seq_field 0, the channel slots as `ackChannels`
-   * puts them, so this packet IS an ack. A driver that streams it at 50 Hz never
-   * has to send a separate ack, and the window never stalls.
+   * One stick sample on the wire: SPECIAL/RM_CONTROL in a type-4 packet, the same
+   * shape the official app sends — header seq_field 0, the channel slots as
+   * `ackChannels` puts them, so this packet IS an ack. A driver that streams it at
+   * 50 Hz never has to send a separate ack, and the window never stalls.
    *
    * `mask` defaults to `STICK_MASK_ALL`: the mask is the actuation gate, and
    * holding both sticks engaged is the only setting that can never gate a channel
-   * off (see the §1.9 gate table).
+   * off (see the §1.9 gate table).  `fire` is bit 85, the app's fire button.
    */
-  stickPacket(channels: StickChannels, opts: { mask?: number; receiver?: number } = {}): Uint8Array {
-    const pkt = this.request(0x00, 0x01, stickPack(channels, opts.mask ?? STICK_MASK_ALL),
-      { receiver: opts.receiver ?? 0x09 });
+  stickPacket(channels: StickChannels,
+              opts: { mask?: number; receiver?: number; fire?: boolean } = {}): Uint8Array {
+    const pkt = this.request(STICK_CMD_SET, STICK_CMD_ID,
+      stickPack(channels, opts.mask ?? STICK_MASK_ALL, opts.fire ?? false),
+      { receiver: opts.receiver ?? 0x09, cmdType: V2_CMD_TYPE.REQ });
     // It went out carrying `ackChannels`, so the robot credits it: this send IS an
     // ack. Counting it keeps the credit guard from paying twice — at 50 Hz of
     // stick frames the timer acks are redundant, which is why the app's own

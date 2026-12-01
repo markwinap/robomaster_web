@@ -6,7 +6,7 @@
  *                                   result with the research repo's
  *                                   `tools/sw_v2_client.py --analyze`
  *   node tools/live-swv2.ts 192.168.1.172 --drive [--hold 4] [--settle 4]
- *                                   drive the app's own 00/01 stick frame through
+ *                                   drive the app's own SPECIAL/RM_CONTROL stick frame through
  *                                   one axis per phase and print what went out
  *
  * The drive run is a calibration, not a demo, so it follows the rules the research

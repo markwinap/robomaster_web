@@ -453,7 +453,7 @@ test('the drive deadzone floors sub-threshold vectors to zero on the wire', asyn
 test('with no SDK session up, the portal’s drive command reaches the robot on the 10607 stick frame', async () => {
   // The point of the sw_v2 control path. Recent S1 firmware binds no SDK port, so
   // the documented 3f/21 has nowhere to go and the only thing that moves the robot
-  // with nothing installed on it is the app's own 00/01 frame. There is no
+  // with nothing installed on it is the app's own stick frame. There is no
   // MockRobot here at all: the SDK link is dialling into the void, and the drive
   // command must still land — on 10607, as a stick frame.
   const robot = new MockSwV2Robot();
