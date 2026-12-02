@@ -35,10 +35,14 @@ import {
   stickUnpack,
   sticksEqual,
   sticksFromVector,
+  STICK_FULL_SCALE,
+  unwrapDelta,
+  unwrapSeries,
   type GimbalPosition,
   xor8,
 } from '../src/swv2.ts';
 import { CONNECT_SETUP, CONNECT_SETUP_SHA } from '../src/connect_setup.ts';
+import { ARM_SETUP, ARM_SETUP_SHA } from '../src/arm_setup.ts';
 import { AnnexBParser } from '../src/nal.ts';
 import { createHash } from 'node:crypto';
 
@@ -424,19 +428,32 @@ test('offsets past the app’s travel clamp rather than wrapping through the fie
 });
 
 test('a command vector lands on the measured channels, with the yaw sign flipped', () => {
-  // NOTES/14 §1.9 channel map, each axis confirmed by driving it on hardware.
-  assert.deepEqual(sticksFromVector({ vx: 3.5 }), { 1: 660 }, 'forward is ch1');
-  assert.deepEqual(sticksFromVector({ vx: -3.5 }), { 1: -660 });
-  assert.deepEqual(sticksFromVector({ vy: 3.5 }), { 0: 660 }, 'left is ch0, same sign as 3f/21 y');
-  assert.deepEqual(sticksFromVector({ wz: 600 }), { 6: -660 }, 'CCW is ch6 negative — the app turns the chassis');
-  assert.deepEqual(sticksFromVector({ pitch: 540 }), { 4: 660 }, 'head up is ch4');
+  // NOTES/14 §1.9 channel map, each axis confirmed by driving it on hardware;
+  // NOTES/14 §1.11 for the scale, measured by holding each channel and reading the
+  // robot's own gimbal_pos push. Pinning the numbers here is deliberate: the SDK
+  // wire maxima this constant used to carry (3.5 m/s, 600 deg/s, 540 deg/s) are
+  // wrong for the stick path by 5x / 2.2x / 26x, and a silent revert re-breaks it.
+  assert.deepEqual(STICK_FULL_SCALE, { vx: 0.65, strafe: 0.15, wz: 273, pitch: 21 });
+  assert.deepEqual(sticksFromVector({ vx: 0.65 }), { 1: 660 }, 'forward is ch1');
+  assert.deepEqual(sticksFromVector({ vx: -0.65 }), { 1: -660 });
+  assert.deepEqual(sticksFromVector({ vy: 0.15 }), { 0: 660 }, 'left is ch0, same sign as 3f/21 y');
+  assert.deepEqual(sticksFromVector({ wz: 273 }), { 6: -660 }, 'CCW is ch6 negative — the app turns the chassis');
+  assert.deepEqual(sticksFromVector({ pitch: 21 }), { 4: 660 }, 'head up is ch4');
   assert.deepEqual(sticksFromVector({}), {}, 'a zero command is centred, not absent-and-stale');
-  assert.deepEqual(sticksFromVector({ vx: 1.75 }), { 1: 330 }, 'half scale is half travel');
+  assert.deepEqual(sticksFromVector({ vx: 0.325 }), { 1: 330 }, 'half scale is half travel');
+  // strafing is its own axis: 4x weaker than forward at the same travel, so one
+  // shared xy scale would make a left command crawl. Absent, it falls back to vx.
+  assert.deepEqual(sticksFromVector({ vy: 0.3 }, { strafe: 0.3 }), { 0: 660 });
+  assert.deepEqual(sticksFromVector({ vy: 0.65 }, { vx: 0.65 }), { 0: 660 });
   // a gentler full scale is a per-link choice, and it scales linearly
-  assert.deepEqual(sticksFromVector({ vx: 1.5 }, { xy: 1.5 }), { 1: 660 });
-  assert.deepEqual(sticksFromVector({ vx: 1.5 }, { xy: 3.0 }), { 1: 330 });
+  assert.deepEqual(sticksFromVector({ vx: 1.5 }, { vx: 1.5 }), { 1: 660 });
+  assert.deepEqual(sticksFromVector({ vx: 1.5 }, { vx: 3.0 }), { 1: 330 });
+  // beyond full scale saturates instead of overflowing the 11-bit field: the portal
+  // pad is calibrated in SDK units, so a full stick means "full authority" here
+  assert.deepEqual(sticksFromVector({ vx: 3.5 }), { 1: 660 }, 'over-scale saturates');
+  assert.deepEqual(sticksFromVector({ wz: -600 }), { 6: 660 });
   // and the whole point of the map: one vector, both sticks engaged
-  const both = sticksFromVector({ vx: 3.5, wz: 600 });
+  const both = sticksFromVector({ vx: 0.65, wz: 273 });
   assert.deepEqual(both, { 1: 660, 6: -660 });
   assert.equal(stickMaskOf(both), STICK_MASK_ALL);
 });
@@ -588,6 +605,67 @@ test('encodeGimbalPosition round-trips every angle the robot reports', () => {
   const fine = decodeGimbalPosition(encodeGimbalPosition(
     { yawGround: 0.04, pitchCur: 0, yawCur: 0, pitchGround: 0, flags: 0 }))!;
   assert.equal(fine.yawGround, 0);
+});
+
+test('yawGround wraps at ±180 and must be unwrapped before it is differenced', () => {
+  // NOTES/14 §1.11. This is not a corner case: the first chassis-yaw rate we
+  // published, 39.5 deg/s, was this bug — a plain subtraction across the wrap
+  // turned a ~131 deg/s turn into a number 3x too small, and the retraction is
+  // recorded in the note rather than quietly rewritten.
+  assert.equal(unwrapDelta(179.5, -179.5), 1);
+  assert.equal(unwrapDelta(-179.5, 179.5), -1);
+  assert.equal(unwrapDelta(170, -170), 20);
+  assert.equal(unwrapDelta(-170, 170), -20);
+  // No wrap, no correction.
+  assert.equal(unwrapDelta(10, 12), 2);
+  assert.equal(unwrapDelta(12, 10), -2);
+  // Exactly on the boundary is ambiguous by construction; the convention is the
+  // positive branch, and callers only ever feed samples ~27 deg apart.
+  assert.equal(unwrapDelta(0, 180), 180);
+
+  // A real turn through the wrap: 10 Hz samples of a chassis spinning at
+  // ~131 deg/s are ~13 deg apart, so the series must stay continuous.
+  const raw = [168.2, 174.9, 179.8, -176.1, -169.4, -162.7];
+  const unwrapped = unwrapSeries(raw);
+  assert.equal(unwrapped.length, raw.length);
+  assert.equal(unwrapped[0], 168.2);
+  for (let i = 1; i < unwrapped.length; i++) {
+    const step = unwrapped[i]! - unwrapped[i - 1]!;
+    assert.ok(step > 0 && step < 20, `step ${step} at ${i}: series jumped`);
+  }
+  // Total turn ≈ 29 deg. The raw series would report a 356 deg span instead.
+  assert.ok(Math.abs((unwrapped[5]! - unwrapped[0]!) - 29.1) < 1e-9,
+    `${unwrapped[5]! - unwrapped[0]!}`);
+  assert.equal(Math.max(...raw) - Math.min(...raw), 355.9,
+    'this is the trap: the raw span is a whole turn on a robot that turned 66 deg');
+});
+
+test('arm setup table matches the C port byte for byte', () => {
+  // The actuation enable (NOTES/14 §1.9). Generated from the app's own session by
+  // tools/gen_arm_setup.py, so the TS and C ports can only drift apart by
+  // regenerating one and not the other — and a robot that will not drive is the
+  // symptom of that, which is far too indirect to leave to chance.
+  assert.equal(ARM_SETUP.length, 1);
+  const [f] = ARM_SETUP;
+  assert.equal(f!.cmdType, 0x40);
+  assert.equal(f!.cmdSet, 0x3f);
+  assert.equal(f!.cmdId, 0x09);
+  assert.equal(f!.receiver, 0x09, 'hdvt, the same receiver the stick frames go to');
+  assert.equal(f!.pktType, 0x05, 'the reliable channel: type 4 is never acked');
+  assert.equal(f!.payload.length / 2, 236);
+  // The payload digest, independent of the table digest: the frame the app sent.
+  assert.equal(createHash('sha256').update(Buffer.from(f!.payload, 'hex'))
+    .digest('hex').slice(0, 12), '57d6861d558c');
+  assert.equal(ARM_SETUP_SHA,
+    '69db32773c5c56b274fa4327daf6baa263cb7b50013835eb262cb8252e919193');
+  // Re-derive the digest from the table, so a hand-edit cannot keep the old hash.
+  const text = ARM_SETUP.map((g) =>
+    `pkt=${g.pktType.toString(16).padStart(2, '0')} ` +
+    `${g.cmdType.toString(16).padStart(2, '0')} ` +
+    `${g.cmdSet.toString(16).padStart(2, '0')}/${g.cmdId.toString(16).padStart(2, '0')} ` +
+    `dst=${g.receiver.toString(16).padStart(2, '0')} pay=${g.payload}`
+  ).join('\n') + '\n';
+  assert.equal(createHash('sha256').update(text).digest('hex'), ARM_SETUP_SHA);
 });
 
 test('connect setup table matches the C port byte for byte', () => {

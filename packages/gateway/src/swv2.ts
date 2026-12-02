@@ -43,6 +43,8 @@ import { EventEmitter } from 'node:events';
 import {
   CONNECT_SETUP,
   CONNECT_SETUP_SHA,
+  ARM_SETUP,
+  ARM_SETUP_SHA,
   STICK_HZ_ACTIVE,
   STICK_HZ_IDLE,
   STICK_MASK_ALL,
@@ -66,6 +68,7 @@ import {
   type MotionReport,
   type MotionVector,
   type StickChannels,
+  type StickScale,
   type SwV2Packet,
 } from '@rmw/core';
 
@@ -96,6 +99,13 @@ export interface SwV2Options {
    * to try — see NOTES/14 §1.9 and the skip list below.
    */
   connectReplay?: boolean;
+  /**
+   * Send the actuation enable (`40/3f/09` + the 236-byte parameter write) after the
+   * manage ack. On by default, because without it a freshly powered-on robot answers
+   * the stick frame and never moves — see `armActuation()` and NOTES/14 §1.9. Off
+   * only for experiments that want to observe the unarmed case.
+   */
+  arm?: boolean;
   /** piggyback the app's idle stick frame on every Nth ack */
   pollFrames?: number;
   /**
@@ -126,7 +136,7 @@ export interface SwV2Options {
    * Defaults to the SDK command maxima (3.5 m/s, 600 deg/s, 540 deg/s) — full
    * authority, not a measured calibration. Lower it to make the stick gentler.
    */
-  stickScale?: { xy?: number; z?: number; pitch?: number };
+  stickScale?: StickScale;
   /**
    * Command floor, same shape and meaning as RobotLink's `driveDeadzone`: a
    * sub-threshold vector is sensor drift, not intent, and on this transport it
@@ -176,10 +186,11 @@ export class SwV2Link extends EventEmitter {
   private readonly ackHz: number;
   private readonly pollFrames: number;
   private readonly driveEnabled: boolean;
+  private readonly armEnabled: boolean;
   private readonly stickHz: number;
   private readonly stickIdleHz: number;
   private readonly stickMask: 0 | 1 | 2 | 3;
-  private readonly stickScale: { xy?: number; z?: number; pitch?: number };
+  private readonly stickScale: StickScale;
   private readonly deadzone: { xy?: number; z?: number; pitch?: number };
   private sock: dgram.Socket | null = null;
   private session: SwV2Session | null = null;
@@ -245,6 +256,7 @@ export class SwV2Link extends EventEmitter {
     this.ackHz = Math.max(2, Math.min(20, opts.ackHz ?? 10));
     this.pollFrames = opts.pollFrames ?? 10;
     this.driveEnabled = opts.drive ?? true;
+    this.armEnabled = opts.arm ?? true;
     this.stickHz = Math.max(5, Math.min(100, opts.stickHz ?? STICK_HZ_ACTIVE));
     this.stickIdleHz = Math.max(1, Math.min(this.stickHz, opts.stickIdleHz ?? STICK_HZ_IDLE));
     this.stickMask = opts.stickMask ?? STICK_MASK_ALL;
@@ -313,6 +325,9 @@ export class SwV2Link extends EventEmitter {
     const every = Math.round(1000 / this.ackHz);
     this.ackTimer = setInterval(() => this.sendAck(), every);
     this.stallTimer = setInterval(() => this.checkStall(), 2000);
+    // Before the stick timer: a cold-booted robot is deaf to `01/04` until this
+    // lands, so arming after the first stick frame wastes the first second.
+    if (this.armEnabled) this.armActuation();
     if (this.driveEnabled) {
       this.stickTick = 0;
       this.stickTimer = setInterval(() => this.sendStick(), Math.round(1000 / this.stickHz));
@@ -388,6 +403,43 @@ export class SwV2Link extends EventEmitter {
       + `(table ${CONNECT_SETUP.length}, sha ${CONNECT_SETUP_SHA.slice(0, 12)})`);
   }
 
+  /**
+   * Send the actuation enable: `40/3f/09` + the 236-byte parameter write, from the
+   * generated `ARM_SETUP` table.
+   *
+   * A freshly powered-on robot ignores a byte-perfect stick frame without it: hdvt
+   * answers `01/04` and never moves, and no telemetry arrives either. The write is
+   * robot-global and outlives the official app's own session, but a power cycle
+   * clears it, so every link has to make it once per boot (NOTES/14 §1.9, VERIFIED
+   * live on four boots: same byte-perfect frame, no motion before the write,
+   * +0.408 m and +35 deg after it).
+   *
+   * It is *not* part of the connect sequence — the app sends it ~30 s into its
+   * session — which is why every earlier "replay the connect sequence" bisect came
+   * back empty. DJI's own SDK table names this command `RM/GAME_STATE_SYNC`, and the
+   * blob is a parameter table (13 key/value records, keys 1001..1010 and 1030..1033);
+   * which key carries the enable is still unknown, so the frame is replayed verbatim
+   * from the app's session rather than reconstructed.
+   */
+  private armActuation(): void {
+    const s = this.session;
+    if (!s) return;
+    let sent = 0;
+    for (const f of ARM_SETUP) {
+      this.send(s.request(f.cmdSet, f.cmdId, Buffer.from(f.payload, 'hex'), {
+        receiver: f.receiver,
+        cmdType: f.cmdType,
+        reliable: f.pktType === SWV2_TYPE.P2R_RELIABLE,
+      }));
+      sent++;
+    }
+    this.log('info', `actuation armed: ${sent} frame(s) `
+      + ARM_SETUP.map((f) => `${f.cmdSet.toString(16).padStart(2, '0')}/`
+        + `${f.cmdId.toString(16).padStart(2, '0')} ${f.name || '(unnamed)'}`).join(', ')
+      + ` (table sha ${ARM_SETUP_SHA.slice(0, 12)}); without this a freshly booted `
+      + 'robot answers the stick frame and does not move');
+  }
+
   private send(bytes: Uint8Array): void {
     this.sock?.send(bytes, this.port, this.opts.robotIp, (e) => {
       if (e) this.log('warn', `sw_v2 send: ${e.message}`);
@@ -455,6 +507,10 @@ export class SwV2Link extends EventEmitter {
     // still robot would otherwise become a live stick count 50 times a second.
     const dz = this.deadzone;
     if (Math.abs(x) < (dz.xy ?? 0)) x = 0;
+    // One floor for both axes, in m/s. Worth knowing that strafing saturates at
+    // 0.15 m/s while forward goes to 0.65 (NOTES/14 §1.11), so a floor sized for
+    // forward eats most of the strafe range: keep this small (it defaults to 0)
+    // and use --drive-deadzone-* only for a gamepad that genuinely drifts.
     if (Math.abs(y) < (dz.xy ?? 0)) y = 0;
     if (Math.abs(zDegPerSec) < (dz.z ?? 0)) zDegPerSec = 0;
     this.stickVector = { ...this.stickVector, vx: x, vy: y, wz: zDegPerSec };

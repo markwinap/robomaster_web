@@ -131,12 +131,15 @@ npm run start -- --robot 192.168.1.172 --conn sta --bridge --swv2
 | `--swv2` | take video + `40/48` telemetry from UDP 10607, and drive the robot there when no SDK session is up |
 | `--swv2-ack <hz>` | ack rate, 2–20, default 10 — **this is the bandwidth throttle**: 1 Hz ≈ 1.0 Mbit/s, 10 Hz ≈ 2.0 Mbit/s, both at 25 fps |
 | `--swv2-arm` | also open the app's second link (`0x71ec`) and arm the media host, which returns the `c0/00` camera capability report (model `W0607_1860AC01`); not needed for video |
-| `--swv2-connect` | replay the official app's connect sequence (generated `CONNECT_SETUP` table, 36 frames) after the manage ack. Experimental: it is the candidate for what enables actuation after a reboot. Frames that write the clock, WiFi country code, config file, sound, zoom or the SDK service are skipped — see `CONNECT_SKIP` |
+| `--swv2-connect` | replay the official app's connect sequence (generated `CONNECT_SETUP` table, 36 frames) after the manage ack. **Not** what enables actuation — that is `--swv2-arm`, sent by default; the arm frame lands ~30 s into the app's session, outside this sequence. Kept for experiments. Frames that write the clock, WiFi country code, config file, sound, zoom or the SDK service are skipped — see `CONNECT_SKIP` |
+| `--no-swv2-arm` | do not send the actuation enable on connect. The link otherwise sends `40/3f/09` + the 236-byte parameter write (generated `ARM_SETUP` table): a freshly powered-on robot answers the stick frame and never moves without it, and a power cycle clears it again |
 | `--swv2-frames` | relay the raw DUML v2 frames to the browser for debugging |
 | `--no-swv2-drive` | keep the stick stream off: camera only, actuation left to the SDK path |
 | `--swv2-stick-hz <hz>` | stick frame rate while driving, default 50 — the app's own rate. `dji_hdvt_uav` holds an expiring stick state, so a slow send reads as neutral |
-| `--swv2-stick-scale <m/s>` | what full stick travel stands for. Default 3.5 m/s (the SDK maximum), **not a measured calibration** — lower it until the robot's top speed matches what you want |
-| `--swv2-stick-scale-z <deg/s>` | same for chassis yaw, default 600 |
+| `--swv2-stick-scale <m/s>` | what full forward travel (ch1) stands for. Default **0.65 m/s, measured on hardware** — the SDK's 3.5 m/s wire maximum is ~5x too high for this path. A request past full scale saturates at full travel |
+| `--swv2-stick-scale-y <m/s>` | same for strafing (ch0), default **0.15**. Its own flag because strafing is ~4x weaker than forward at equal travel, with a wide deadband: 25% travel does nothing at all |
+| `--swv2-stick-scale-z <deg/s>` | same for chassis yaw (ch6), default **273 deg/s**, measured — and non-linear, since 25% travel is already 132 deg/s |
+| `--swv2-stick-scale-pitch <deg/s>` | same for gimbal pitch (ch4), default **21 deg/s**, measured. The gimbal stops near +39 deg, so a held command goes quiet there — that is the stop, not a lost link |
 
 The control path is the app's frame, not a re-interpretation of it: `00/01` to
 `dji_hdvt_uav` (`0x09`) with both sticks engaged (byte-1 bits 8–9 = 3, the gate

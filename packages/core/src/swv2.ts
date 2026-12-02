@@ -629,14 +629,27 @@ export function stickUnpack(payload: Uint8Array): StickFrame | null {
 }
 
 /**
- * Full-scale command that a full stick deflection (±660) stands for. These are
- * the wire maxima of the equivalent SDK commands (3f/21: ±3.5 m/s, ±600 deg/s;
- * 04/0c speed: 0-540 deg/s), NOT a measured stick-to-m/s calibration: the stick
- * frame is a position-style input and hdvt never reports the speed it wanted, so
- * the only honest scale is full authority. Override per link for a gentler one —
- * the portal already caps its own stick at 1.5 m/s.
+ * What a full stick deflection (±660) actually buys, measured on the robot
+ * (NOTES/14 §1.11): each channel held at fixed travel on a clear floor, read back
+ * from the robot's own 10 Hz `gimbal_pos` push, translation by tape measure.
+ *
+ * These replace the SDK command maxima this constant used to carry (3f/21:
+ * ±3.5 m/s, ±600 deg/s; 04/0c speed: 0-540 deg/s). Those are the **wired SDK**
+ * path's wire maxima and were never checked against the stick frame; on this path
+ * they are wrong by ~5x on translation, 2.2x on yaw and 26x on gimbal pitch.
+ *
+ * Two shape facts the numbers force:
+ *  - `strafe` (ch0) is not a scaled copy of `vx` (ch1). The same travel gives ~4x
+ *    less motion at full deflection and *nothing* at 25%, so that axis has a wide
+ *    deadband. The app never sends ch0 alone above 27 counts — it drives by mixing
+ *    ch0 with ch1 instead of strafing.
+ *  - yaw is non-linear: 25% travel is 132 deg/s, 100% is 273 deg/s. A linear scale
+ *    anchored at full travel therefore under-commands at mid-stick.
+ *
+ * Measured under the config our own `3f/09` arm write applies, one floor surface,
+ * standing starts, 2-4 s holds; the translation figures are eyeball estimates (±20%).
  */
-export const STICK_FULL_SCALE = { xy: 3.5, z: 600, pitch: 540 };
+export const STICK_FULL_SCALE = { vx: 0.65, strafe: 0.15, wz: 273, pitch: 21 };
 
 /** A command in the portal's units: m/s forward, m/s left, deg/s CCW, deg/s up. */
 export interface MotionVector {
@@ -646,25 +659,39 @@ export interface MotionVector {
   pitch?: number;
 }
 
+/** Stick scale in the portal's units. `strafe` covers ch0; `vx` covers ch1. */
+export interface StickScale {
+  vx?: number;
+  strafe?: number;
+  wz?: number;
+  pitch?: number;
+}
+
 /**
  * Command vector → stick offsets, on the verified channel map. Note the yaw sign
  * flip: 3f/21 z is CCW-positive, ch6 is clockwise-positive.
+ *
+ * A request beyond full scale saturates at full travel rather than overflowing the
+ * 11-bit field: the portal's pad is calibrated in the SDK's ±3.5 m/s, so a full
+ * stick on the sw_v2 path is a ratio of ~5 and simply means "full authority".
  */
 export function sticksFromVector(
   v: MotionVector,
-  scale: { xy?: number; z?: number; pitch?: number } = STICK_FULL_SCALE,
+  scale: StickScale = STICK_FULL_SCALE,
 ): StickChannels {
-  const xy = scale.xy ?? STICK_FULL_SCALE.xy;
-  const z = scale.z ?? STICK_FULL_SCALE.z;
+  const vx = scale.vx ?? STICK_FULL_SCALE.vx;
+  const strafe = scale.strafe ?? vx;
+  const wz = scale.wz ?? STICK_FULL_SCALE.wz;
   const pitch = scale.pitch ?? STICK_FULL_SCALE.pitch;
   const ch: StickChannels = {};
   const put = (k: number, ratio: number) => {
-    const off = Math.round(ratio * STICK_TRAVEL);
+    const r = Math.max(-1, Math.min(1, ratio));
+    const off = Math.round(r * STICK_TRAVEL);
     if (off) ch[k] = off;
   };
-  put(1, (v.vx ?? 0) / xy);
-  put(0, (v.vy ?? 0) / xy);
-  put(6, -(v.wz ?? 0) / z);
+  put(1, (v.vx ?? 0) / vx);
+  put(0, (v.vy ?? 0) / strafe);
+  put(6, -(v.wz ?? 0) / wz);
   put(4, (v.pitch ?? 0) / pitch);
   return ch;
 }
@@ -695,6 +722,14 @@ export const DATA_ANALYSIS_MOTION_LEN = 62;
  * Same command id, different `msg_id` — see `decodeGimbalPosition`.
  */
 export const DATA_ANALYSIS_GIMBAL_LEN = 11;
+
+/**
+ * The rate the `gimbal_pos` subscription asks for and the robot delivers —
+ * measured at 10.3 Hz over 82 pushes on a live session (NOTES/14 §1.10). It is
+ * the clock for turning a sample count into a duration: the 62-byte motion push
+ * is only 1 Hz and is condition-gated, so this is the series to time a turn with.
+ */
+export const GIMBAL_PUSH_HZ = 10;
 
 export interface MotionReport {
   /** subscription mode / message handle echoed by the push header */
@@ -780,6 +815,42 @@ export function encodeGimbalPosition(g: GimbalPosition): Uint8Array {
   put(6, g.yawCur);
   put(8, g.pitchGround);
   out[10] = g.flags & 0xff;
+  return out;
+}
+
+/**
+ * Wrap-corrected delta between two consecutive readings of a ±180° angle, in
+ * degrees. `yawGround` is reported as a signed i16 at 0.1° and wraps at ±180, so
+ * a plain subtraction across the wrap reports a ~360° jump — and a rate computed
+ * from that is wrong by a whole turn. This is not hypothetical: an early chassis
+ * yaw measurement read 39.5 deg/s this way when the true figure was ~131 deg/s
+ * (retracted in NOTES/14 §1.11).
+ *
+ * Only valid between samples that are close together relative to the range,
+ * which is what a 10 Hz push gives: at 0.1° resolution and a measured 273 deg/s
+ * top rate, consecutive samples are ~27° apart.
+ */
+export function unwrapDelta(prev: number, next: number): number {
+  let d = next - prev;
+  while (d > 180) d -= 360;
+  while (d < -180) d += 360;
+  return d;
+}
+
+/**
+ * A ±180° angle series as a continuous, unwrapped series: each sample is the
+ * previous one plus the wrap-corrected delta. Use this before differencing or
+ * spanning — `max - min` of the raw series is ~360 on a robot that barely turned
+ * if it happened to straddle the wrap.
+ */
+export function unwrapSeries(values: readonly number[]): number[] {
+  const out: number[] = [];
+  let acc = 0;
+  for (const [i, v] of values.entries()) {
+    if (i === 0) acc = v;
+    else acc += unwrapDelta(values[i - 1]!, v);
+    out.push(acc);
+  }
   return out;
 }
 

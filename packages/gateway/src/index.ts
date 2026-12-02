@@ -42,10 +42,23 @@
  *   --swv2-stick-hz <hz>    stick frame rate while driving, default 50 — the rate
  *                     the app itself uses. Rate is not cosmetic: hdvt holds a stick
  *                     state that expires, so a slow send reads as "not driving".
- *   --swv2-stick-scale <m/s>  what full stick travel stands for. Default 3.5
- *                     (the 3f/21 maximum = full authority); 1.5 matches the
- *                     portal's own stick cap and makes the robot much gentler.
- *   --swv2-stick-scale-z <deg/s>  same for chassis yaw, default 600.
+ *   --swv2-stick-scale <m/s>  what full forward travel (ch1, ±660) stands for.
+ *                     Default 0.65 — measured on hardware, not the 3f/21 wire
+ *                     maximum (3.5), which is ~5x too high for this path
+ *                     (NOTES/14 §1.11). Raise it to make the stick feel twitchy:
+ *                     a request past full scale saturates at full travel.
+ *   --swv2-stick-scale-y <m/s>  same for strafing (ch0), default 0.15. Its own
+ *                     flag because strafing is ~4x weaker than forward at equal
+ *                     travel and has a wide deadband — 25% travel does nothing.
+ *   --swv2-stick-scale-z <deg/s>  same for chassis yaw (ch6), default 273.
+ *                     Measured, and non-linear: 25% travel is already 132 deg/s.
+ *   --swv2-stick-scale-pitch <deg/s>  same for gimbal pitch (ch4), default 21.
+ *                     The gimbal stops at about +39 deg, so a held pitch command
+ *                     goes quiet there — that is the stop, not a lost link.
+ *   --no-swv2-arm     do not send the actuation enable (`40/3f/09` + the 236-byte
+ *                     parameter write) on connect. Off by default only for
+ *                     experiments: a freshly powered-on robot answers the stick
+ *                     frame and never moves without it (NOTES/14 §1.9).
  *
  * --drive-deadzone-xy <m/s> / --drive-deadzone-z <deg/s> put a floor under
  * every 3f/21: a vector smaller than that is stick or gyro drift, not intent
@@ -153,11 +166,14 @@ const gateway = startGateway({
     ackHz: Number(arg('swv2-ack', '10')),
     armMedia: flag('swv2-arm'),
     connectReplay: flag('swv2-connect'),
+    arm: !flag('no-swv2-arm'),
     drive: !flag('no-swv2-drive'),
     stickHz: Number(arg('swv2-stick-hz', '50')),
     stickScale: {
-      xy: Number(arg('swv2-stick-scale', '3.5')),
-      z: Number(arg('swv2-stick-scale-z', '600')),
+      vx: Number(arg('swv2-stick-scale', '0.65')),
+      strafe: Number(arg('swv2-stick-scale-y', '0.15')),
+      wz: Number(arg('swv2-stick-scale-z', '273')),
+      pitch: Number(arg('swv2-stick-scale-pitch', '21')),
     },
   },
   swV2Frames: flag('swv2-frames'),

@@ -83,6 +83,8 @@ export class MockSwV2Robot {
   stickFrames = 0;
   /** stick frames at mask 0: the app's at-rest frame, which a driver must keep sending */
   atRestFrames = 0;
+  /** requests seen before the first stick frame; -1 until a stick frame arrives */
+  stickAfterRequests = -1;
   lastStick: StickFrame | null = null;
   readonly stickSenders = new Set<number>();
   readonly stickReceivers = new Set<number>();
@@ -173,6 +175,11 @@ export class MockSwV2Robot {
               const st = stickUnpack(f.payload);
               if (!st) continue;
               this.stickFrames++;
+              // How many requests had already landed when the first stick frame
+              // arrived. Ordering is part of the actuation contract: a stick frame
+              // sent before the `3f/09` enable is answered and ignored (NOTES/14
+              // §1.9), so a port that arms after driving silently does nothing.
+              if (this.stickAfterRequests < 0) this.stickAfterRequests = this.requests.length;
               this.stickSenders.add(f.sender);
               this.stickReceivers.add(f.receiver);
               this.lastStick = st;

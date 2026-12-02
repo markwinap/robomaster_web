@@ -20,6 +20,7 @@ import {
 import { MockSwV2Robot, fakeAnnexB } from '../src/mock-swv2.ts';
 import { CONNECT_SKIP, SwV2Link, asciiRun, findParamStart } from '../src/swv2.ts';
 import { CONNECT_SETUP } from '@rmw/core';
+import { ARM_SETUP, ARM_SETUP_SHA } from '@rmw/core';
 
 const unhex = (h: string) => Uint8Array.from(h.match(/../g)!.map((x) => parseInt(x, 16)));
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -363,7 +364,7 @@ test('a custom stick scale maps the portal’s units onto the same travel', asyn
   const port = await robot.listen();
   // 1.5 m/s full scale: the portal's own speed cap, so a pushed stick is a pushed
   // stick rather than a fraction of an authority nobody measured.
-  const link = new SwV2Link({ robotIp: '127.0.0.1', port, ackHz: 10, stickScale: { xy: 1.5, z: 300 } });
+  const link = new SwV2Link({ robotIp: '127.0.0.1', port, ackHz: 10, stickScale: { vx: 1.5, strafe: 1.5, wz: 300 } });
   t.after(() => {
     link.stop();
     robot.close();
@@ -414,10 +415,52 @@ test('the link decodes the robot’s 48/08 motion push into position and velocit
   assert.equal(seen.length, 1, 'a gimbal push is not a motion report');
 });
 
+test('the actuation enable goes out on connect, before any stick frame', async (t) => {
+  // NOTES/14 §1.9, VERIFIED on hardware across four boots: a freshly powered-on
+  // robot answers a byte-perfect `01/04` stick frame and never moves until the
+  // `3f/09` parameter write lands, and a power cycle clears it again. So the link
+  // sends it itself — this test is what stops the ports regressing to "only drives
+  // a robot the official app has already armed".
+  const robot = new MockSwV2Robot();
+  const port = await robot.listen();
+  const link = new SwV2Link({ robotIp: '127.0.0.1', port, ackHz: 10 });
+  t.after(() => {
+    link.stop();
+    robot.close();
+  });
+  link.on('video', () => {});
+  await link.start();
+  await wait(200);
+
+  const key = (f: { cmdSet: number; cmdId: number }) =>
+    `${f.cmdSet.toString(16).padStart(2, '0')}/${f.cmdId.toString(16).padStart(2, '0')}`;
+  const arm = robot.requests.filter((r) => r.cmdSet === 0x3f && r.cmdId === 0x09);
+  assert.equal(arm.length, ARM_SETUP.length, 'the arm table went out exactly once');
+  assert.deepEqual(
+    arm.map((r) => `${r.pktType} ${r.cmdType} ${key(r)}@${r.receiver.toString(16)} ${r.payload}`),
+    ARM_SETUP.map((f) => `${f.pktType} ${f.cmdType} ${key(f)}@${f.receiver.toString(16)} ${f.payload}`),
+  );
+  // Type 5, because that is the only channel the robot acks on (§9) — a type-4 copy
+  // of the same bytes is never answered, which is how this frame was first missed.
+  assert.deepEqual([...new Set(arm.map((r) => r.pktType))], [SWV2_TYPE.P2R_RELIABLE]);
+  assert.equal(robot.reliableAcks, ARM_SETUP.length, 'the robot acked the enable');
+  // Pin the payload by its own digest, independently of the table digest: the table
+  // hash alone would also pass if the generator emitted a different frame.
+  assert.equal(arm[0].payload.length / 2, 236, 'the 236-byte parameter write');
+  assert.equal(createHash('sha256').update(Buffer.from(arm[0].payload, 'hex'))
+    .digest('hex').slice(0, 12), '57d6861d558c');
+  assert.equal(ARM_SETUP_SHA.slice(0, 12), '69db32773c5c');
+  // Ordering is part of the contract: arming after the stick stream starts wastes
+  // the first second of every drive, on a robot that ignores frames until it lands.
+  assert.ok(robot.stickAfterRequests >= 1,
+    `arm must precede the first stick frame (requests before it: ${robot.stickAfterRequests})`);
+  assert.equal(key(robot.requests[0]), '3f/09', 'the enable is the first request out');
+});
+
 test('--swv2-connect replays the app sequence on the reliable channel only', async (t) => {
   const robot = new MockSwV2Robot();
   const port = await robot.listen();
-  const link = new SwV2Link({ robotIp: '127.0.0.1', port, ackHz: 10, connectReplay: true });
+  const link = new SwV2Link({ robotIp: '127.0.0.1', port, ackHz: 10, connectReplay: true, arm: false });
   t.after(() => {
     link.stop();
     robot.close();
@@ -456,7 +499,11 @@ test('--swv2-connect replays the app sequence on the reliable channel only', asy
   assert.equal(addMsg.length, 2);
 });
 
-test('without --swv2-connect the link sends no connect frames at all', async (t) => {
+test('without --swv2-connect the only request is the actuation enable', async (t) => {
+  // The default session used to ask for nothing at all. It now sends the arm frame,
+  // because a cold-booted robot is otherwise deaf to the stick stream (NOTES/14
+  // §1.9) — so "sends nothing" is no longer the contract, and this pins what it
+  // does send instead: the enable, and nothing else.
   const robot = new MockSwV2Robot();
   const port = await robot.listen();
   const link = new SwV2Link({ robotIp: '127.0.0.1', port, ackHz: 10 });
@@ -468,6 +515,9 @@ test('without --swv2-connect the link sends no connect frames at all', async (t)
   await link.start();
   await wait(300);
   assert.deepEqual(robot.requests.filter((r) => r.cmdSet === 0x48), [],
-    'no VIRTUAL_BUS subscribe: the default session asks for nothing');
-  assert.equal(robot.reliableAcks, 0, 'and therefore gets no type-3 acks');
+    'no VIRTUAL_BUS subscribe: the default session asks for no telemetry');
+  assert.deepEqual(robot.requests.map((r) =>
+    `${r.cmdSet.toString(16).padStart(2, '0')}/${r.cmdId.toString(16).padStart(2, '0')}`),
+    ['3f/09'], 'the enable is the only request on a default session');
+  assert.equal(robot.reliableAcks, ARM_SETUP.length, 'and it is the only type-3 ack we get');
 });
