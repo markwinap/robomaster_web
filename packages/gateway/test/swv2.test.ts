@@ -423,7 +423,10 @@ test('the actuation enable goes out on connect, before any stick frame', async (
   // a robot the official app has already armed".
   const robot = new MockSwV2Robot();
   const port = await robot.listen();
-  const link = new SwV2Link({ robotIp: '127.0.0.1', port, ackHz: 10 });
+  // subscribe: false so the reliable-ack count below means "the enable was acked"
+  // and not "the enable plus the five subscription frames were". The default
+  // session, which sends both, is pinned by its own test further down.
+  const link = new SwV2Link({ robotIp: '127.0.0.1', port, ackHz: 10, subscribe: false });
   t.after(() => {
     link.stop();
     robot.close();
@@ -460,7 +463,7 @@ test('the actuation enable goes out on connect, before any stick frame', async (
 test('--swv2-connect replays the app sequence on the reliable channel only', async (t) => {
   const robot = new MockSwV2Robot();
   const port = await robot.listen();
-  const link = new SwV2Link({ robotIp: '127.0.0.1', port, ackHz: 10, connectReplay: true, arm: false });
+  const link = new SwV2Link({ robotIp: '127.0.0.1', port, ackHz: 10, connectReplay: true, arm: false, subscribe: false });
   t.after(() => {
     link.stop();
     robot.close();
@@ -499,11 +502,13 @@ test('--swv2-connect replays the app sequence on the reliable channel only', asy
   assert.equal(addMsg.length, 2);
 });
 
-test('without --swv2-connect the only request is the actuation enable', async (t) => {
-  // The default session used to ask for nothing at all. It now sends the arm frame,
-  // because a cold-booted robot is otherwise deaf to the stick stream (NOTES/14
-  // §1.9) — so "sends nothing" is no longer the contract, and this pins what it
-  // does send instead: the enable, and nothing else.
+test('a default session sends the enable, then the telemetry subscription, nothing else', async (t) => {
+  // The default session used to ask for nothing at all. It now sends two writes,
+  // because they are two separate robot-global states and a power cycle clears both:
+  // the `3f/09` enable, without which a cold-booted robot answers the stick frame and
+  // never moves (NOTES/14 §1.9), and the `48/*` subscription, without which it drives
+  // but reports no `48/08` at all (§1.10). "Sends nothing" is no longer the contract,
+  // so this pins exactly what it does send, in order.
   const robot = new MockSwV2Robot();
   const port = await robot.listen();
   const link = new SwV2Link({ robotIp: '127.0.0.1', port, ackHz: 10 });
@@ -514,10 +519,18 @@ test('without --swv2-connect the only request is the actuation enable', async (t
   link.on('video', () => {});
   await link.start();
   await wait(300);
-  assert.deepEqual(robot.requests.filter((r) => r.cmdSet === 0x48), [],
-    'no VIRTUAL_BUS subscribe: the default session asks for no telemetry');
-  assert.deepEqual(robot.requests.map((r) =>
-    `${r.cmdSet.toString(16).padStart(2, '0')}/${r.cmdId.toString(16).padStart(2, '0')}`),
-    ['3f/09'], 'the enable is the only request on a default session');
-  assert.equal(robot.reliableAcks, ARM_SETUP.length, 'and it is the only type-3 ack we get');
+
+  const key = (f: { cmdSet: number; cmdId: number }) =>
+    `${f.cmdSet.toString(16).padStart(2, '0')}/${f.cmdId.toString(16).padStart(2, '0')}`;
+  const want = ['3f/09', ...CONNECT_SETUP.filter((f) => f.cmdSet === 0x48).map(key)];
+  assert.deepEqual(robot.requests.map(key), want,
+    'the enable, then the VIRTUAL_BUS subscribe, and nothing else');
+  // The subscribe is the 48 frames only. The connect table also carries a camera
+  // clock write, a WiFi country-code write and a config write; those stay in the
+  // table and off the wire unless --swv2-connect asks for them.
+  assert.deepEqual(robot.requests.filter((r) => r.cmdSet !== 0x3f && r.cmdSet !== 0x48), [],
+    'the subscribe must not drag the rest of the connect table onto the wire');
+  assert.equal(robot.reliableAcks, want.length, 'every write rides type 5 and is acked');
+  assert.ok(robot.stickAfterRequests >= want.length,
+    'both writes precede the stick stream: a robot deaf until they land');
 });

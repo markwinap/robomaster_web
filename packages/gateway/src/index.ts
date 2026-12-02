@@ -59,6 +59,11 @@
  *                     parameter write) on connect. Off by default only for
  *                     experiments: a freshly powered-on robot answers the stick
  *                     frame and never moves without it (NOTES/14 §1.9).
+ *   --no-swv2-subscribe
+ *                     do not send the `48/01`/`48/04`/`48/03` telemetry subscription
+ *                     on connect. It is a separate robot-global state from the enable
+ *                     and a power cycle clears both, so without it a freshly booted
+ *                     robot drives but reports no `48/08` at all (NOTES/14 §1.10).
  *
  * --drive-deadzone-xy <m/s> / --drive-deadzone-z <deg/s> put a floor under
  * every 3f/21: a vector smaller than that is stick or gyro drift, not intent
@@ -167,6 +172,7 @@ const gateway = startGateway({
     armMedia: flag('swv2-arm'),
     connectReplay: flag('swv2-connect'),
     arm: !flag('no-swv2-arm'),
+    subscribe: !flag('no-swv2-subscribe'),
     drive: !flag('no-swv2-drive'),
     stickHz: Number(arg('swv2-stick-hz', '50')),
     stickScale: {

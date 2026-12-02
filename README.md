@@ -133,6 +133,7 @@ npm run start -- --robot 192.168.1.172 --conn sta --bridge --swv2
 | `--swv2-arm` | also open the app's second link (`0x71ec`) and arm the media host, which returns the `c0/00` camera capability report (model `W0607_1860AC01`); not needed for video |
 | `--swv2-connect` | replay the official app's connect sequence (generated `CONNECT_SETUP` table, 36 frames) after the manage ack. **Not** what enables actuation — that is `--swv2-arm`, sent by default; the arm frame lands ~30 s into the app's session, outside this sequence. Kept for experiments. Frames that write the clock, WiFi country code, config file, sound, zoom or the SDK service are skipped — see `CONNECT_SKIP` |
 | `--no-swv2-arm` | do not send the actuation enable on connect. The link otherwise sends `40/3f/09` + the 236-byte parameter write (generated `ARM_SETUP` table): a freshly powered-on robot answers the stick frame and never moves without it, and a power cycle clears it again |
+| `--no-swv2-subscribe` | do not send the telemetry subscription on connect. The link otherwise replays the `48/01` + `48/04`/`48/03` VIRTUAL_BUS frames out of `CONNECT_SETUP` (and nothing else from that table), which is what makes `48/08` — position, velocity, `gimbal_pos` — arrive at all. It is a **separate robot-global state** from the enable and a power cycle clears both, so the verified cold-boot recipe is manage → `3f/09` → subscribe → sticks |
 | `--swv2-frames` | relay the raw DUML v2 frames to the browser for debugging |
 | `--no-swv2-drive` | keep the stick stream off: camera only, actuation left to the SDK path |
 | `--swv2-stick-hz <hz>` | stick frame rate while driving, default 50 — the app's own rate. `dji_hdvt_uav` holds an expiring stick state, so a slow send reads as neutral |
@@ -484,11 +485,16 @@ And for control on that same carrier:
   `stop()` sends an explicit at-rest frame instead of trusting silence
 - **two telemetry subscriptions share `48/08`**, told apart by `msg_id` and length:
   the 62-byte motion report (position m, velocity m/s) at **1 Hz**, and the 11-byte
-  `gimbal_pos` (four angles at 0.1°) at **10 Hz**. The robot sends both without being
-  asked. The 1 Hz report is too slow to close a loop but fine to confirm a phase
-  moved the robot; the 10 Hz one is the only fast feedback on this transport and it
-  is the angle `ch4` commands, so it is what a gimbal calibration is read off. The
-  HUD shows both as `swv2_motion` / `swv2_gimbal`
+  `gimbal_pos` (four angles at 0.1°) at **10 Hz**. They arrive because the link asked:
+  the `48/01`/`48/04`/`48/03` frames go out on connect (`--no-swv2-subscribe` to
+  suppress), and that subscription is a robot-global state a power cycle clears, so a
+  client that never sends it sees no `48/08` at all. The 1 Hz report is additionally
+  **condition-gated** — it appeared in the first runs of a boot and then stopped while
+  `gimbal_pos` kept flowing — so a missing motion report is not a fault, and a gimbal
+  calibration must be read off the 10 Hz series. That one is also the angle `ch4`
+  commands, and its `yaw_ground` wraps at ±180°, so differencing it needs the wrap
+  corrected (`unwrapDelta`) — an uncorrected yaw rate under-reports a spin by whole
+  revolutions. The HUD shows both as `swv2_motion` / `swv2_gimbal`
 - **the codec clamps, the research tool wraps.** Offsets beyond ±660 are clamped
   here; `sw_v2_client.py` wraps them into the 11-bit field instead. The golden
   vectors deliberately contain only in-travel cases and the divergence is pinned

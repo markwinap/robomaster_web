@@ -106,6 +106,17 @@ export interface SwV2Options {
    * only for experiments that want to observe the unarmed case.
    */
   arm?: boolean;
+  /**
+   * Send the telemetry subscription — the `48/01`/`48/03`/`48/04` frames out of the
+   * generated `CONNECT_SETUP` table, and nothing else from it — after the manage ack.
+   * On by default, because `48/08` (position, velocity, `gimbal_pos`) only flows for
+   * a boot in which someone has subscribed, and the subscription is a separate
+   * robot-global state from the actuation enable: `arm` alone buys actuation with no
+   * readout. Only the `48` frames are sent — not the clock write, country-code write
+   * or config write that the rest of the table carries. See `subscribeTelemetry()`
+   * and NOTES/14 §1.10.
+   */
+  subscribe?: boolean;
   /** piggyback the app's idle stick frame on every Nth ack */
   pollFrames?: number;
   /**
@@ -187,6 +198,7 @@ export class SwV2Link extends EventEmitter {
   private readonly pollFrames: number;
   private readonly driveEnabled: boolean;
   private readonly armEnabled: boolean;
+  private readonly subscribeEnabled: boolean;
   private readonly stickHz: number;
   private readonly stickIdleHz: number;
   private readonly stickMask: 0 | 1 | 2 | 3;
@@ -257,6 +269,7 @@ export class SwV2Link extends EventEmitter {
     this.pollFrames = opts.pollFrames ?? 10;
     this.driveEnabled = opts.drive ?? true;
     this.armEnabled = opts.arm ?? true;
+    this.subscribeEnabled = opts.subscribe ?? true;
     this.stickHz = Math.max(5, Math.min(100, opts.stickHz ?? STICK_HZ_ACTIVE));
     this.stickIdleHz = Math.max(1, Math.min(this.stickHz, opts.stickIdleHz ?? STICK_HZ_IDLE));
     this.stickMask = opts.stickMask ?? STICK_MASK_ALL;
@@ -328,6 +341,7 @@ export class SwV2Link extends EventEmitter {
     // Before the stick timer: a cold-booted robot is deaf to `01/04` until this
     // lands, so arming after the first stick frame wastes the first second.
     if (this.armEnabled) this.armActuation();
+    if (this.subscribeEnabled) this.subscribeTelemetry();
     if (this.driveEnabled) {
       this.stickTick = 0;
       this.stickTimer = setInterval(() => this.sendStick(), Math.round(1000 / this.stickHz));
@@ -438,6 +452,38 @@ export class SwV2Link extends EventEmitter {
         + `${f.cmdId.toString(16).padStart(2, '0')} ${f.name || '(unnamed)'}`).join(', ')
       + ` (table sha ${ARM_SETUP_SHA.slice(0, 12)}); without this a freshly booted `
       + 'robot answers the stick frame and does not move');
+  }
+
+  /**
+   * Subscribe `48/08` the way the app does: the VIRTUAL_BUS frames from the generated
+   * `CONNECT_SETUP` table, in capture order, on the reliable channel — `48/01`
+   * ADD_NODE, then `48/04` DEL_MSG + `48/03` ADD_MSG twice (the 62-byte motion report
+   * at 1 Hz and the 11-byte `gimbal_pos` at 10 Hz). Nothing else from the table: the
+   * clock write, the WiFi country-code write and the config write are deliberately
+   * left in it (NOTES/14 §1.9 skip list).
+   *
+   * This is a separate write from `armActuation()`, and the two are separate
+   * robot-global states, both cleared by a power cycle: the enable without the
+   * subscription drives a cold robot that reports nothing, and the subscription
+   * without the enable reports without driving. Verified live as the three-step
+   * recipe — manage, `3f/09`, subscribe — on four boots (NOTES/14 §1.9).
+   */
+  private subscribeTelemetry(): void {
+    const s = this.session;
+    if (!s) return;
+    let sent = 0;
+    for (const f of CONNECT_SETUP) {
+      if (f.cmdSet !== 0x48) continue;
+      this.send(s.request(f.cmdSet, f.cmdId, Buffer.from(f.payload, 'hex'), {
+        receiver: f.receiver,
+        cmdType: f.cmdType,
+        reliable: f.pktType === SWV2_TYPE.P2R_RELIABLE,
+      }));
+      sent++;
+    }
+    this.log('info', `telemetry subscribed: ${sent} VIRTUAL_BUS frame(s) from the `
+      + `connect table (48/01, 48/04+48/03 x2) — 48/08 motion at 1 Hz, gimbal_pos at `
+      + '10 Hz; without this a freshly booted robot reports nothing at all');
   }
 
   private send(bytes: Uint8Array): void {
