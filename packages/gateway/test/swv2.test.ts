@@ -18,7 +18,8 @@ import {
   type MotionReport,
 } from '@rmw/core';
 import { MockSwV2Robot, fakeAnnexB } from '../src/mock-swv2.ts';
-import { SwV2Link, asciiRun, findParamStart } from '../src/swv2.ts';
+import { CONNECT_SKIP, SwV2Link, asciiRun, findParamStart } from '../src/swv2.ts';
+import { CONNECT_SETUP } from '@rmw/core';
 
 const unhex = (h: string) => Uint8Array.from(h.match(/../g)!.map((x) => parseInt(x, 16)));
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -402,4 +403,62 @@ test('the link decodes the robot’s 48/08 motion push into position and velocit
   robot.pushMotion(unhex('000a6dfcf8000700f10002'));
   await wait(150);
   assert.equal(seen.length, 1, 'the short push must not decode as motion');
+});
+
+test('--swv2-connect replays the app sequence on the reliable channel only', async (t) => {
+  const robot = new MockSwV2Robot();
+  const port = await robot.listen();
+  const link = new SwV2Link({ robotIp: '127.0.0.1', port, ackHz: 10, connectReplay: true });
+  t.after(() => {
+    link.stop();
+    robot.close();
+  });
+  link.on('video', () => {});
+  await link.start();
+  await wait(200);
+
+  const key = (f: { cmdSet: number; cmdId: number }) =>
+    `${f.cmdSet.toString(16).padStart(2, '0')}/${f.cmdId.toString(16).padStart(2, '0')}`;
+  const expected = CONNECT_SETUP.filter((f) => !CONNECT_SKIP[key(f)]);
+  assert.ok(expected.length < CONNECT_SETUP.length, 'the skip list must actually skip');
+  assert.equal(robot.requests.length, expected.length,
+    `expected ${expected.length} of ${CONNECT_SETUP.length} connect frames on the wire`);
+  // Every one of them rode type 5. This is the point of carrying pktType in the
+  // table: the mock answers here and would answer nothing for a type-4 copy.
+  assert.deepEqual([...new Set(robot.requests.map((r) => r.pktType))], [SWV2_TYPE.P2R_RELIABLE]);
+  assert.equal(robot.reliableAcks, expected.length, 'the robot acked every replayed frame');
+  for (const f of CONNECT_SETUP) {
+    if (!CONNECT_SKIP[key(f)]) continue;
+    const hit = robot.requests.filter((r) => r.cmdSet === f.cmdSet && r.cmdId === f.cmdId);
+    assert.equal(hit.length, 0, `${key(f)} must never be replayed: ${CONNECT_SKIP[key(f)]}`);
+  }
+  // Compare the whole ordered sequence, not per-id membership: `00/4f` appears five
+  // times with different payloads, so a per-id check cannot tell a replay that
+  // dropped one of them from one that reordered them.
+  const want = expected.map((f) =>
+    `${key(f)}@${f.receiver.toString(16)} ${f.cmdType.toString(16)} ${f.payload}`);
+  const got = robot.requests.map((r) =>
+    `${key(r)}@${r.receiver.toString(16)} ${r.cmdType.toString(16)} ${r.payload}`);
+  assert.deepEqual(got, want, 'the replayed sequence must be the capture sequence');
+  // The two telemetry subscriptions are replayed — the 62-byte motion report and
+  // the 10 Hz 11-byte push — because they are read-only and they are what the
+  // portal's telemetry depends on.
+  const addMsg = robot.requests.filter((r) => r.cmdSet === 0x48 && r.cmdId === 0x03);
+  assert.equal(addMsg.length, 2);
+});
+
+test('without --swv2-connect the link sends no connect frames at all', async (t) => {
+  const robot = new MockSwV2Robot();
+  const port = await robot.listen();
+  const link = new SwV2Link({ robotIp: '127.0.0.1', port, ackHz: 10 });
+  t.after(() => {
+    link.stop();
+    robot.close();
+  });
+  link.on('video', () => {});
+  await link.start();
+  await wait(300);
+  assert.deepEqual(robot.requests.filter((r) => r.cmdSet === 0x48), [],
+    'no VIRTUAL_BUS subscribe: the default session asks for nothing');
+  assert.equal(robot.reliableAcks, 0, 'and therefore gets no type-3 acks');
 });

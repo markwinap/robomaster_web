@@ -41,6 +41,8 @@
 import dgram from 'node:dgram';
 import { EventEmitter } from 'node:events';
 import {
+  CONNECT_SETUP,
+  CONNECT_SETUP_SHA,
   STICK_HZ_ACTIVE,
   STICK_HZ_IDLE,
   STICK_MASK_ALL,
@@ -83,6 +85,15 @@ export interface SwV2Options {
    * manage on the control link already streams (§1.4).
    */
   armMedia?: boolean;
+  /**
+   * Replay the official app's connect sequence after the manage ack, from the
+   * generated `CONNECT_SETUP` table. Off by default: the sequence contains frames
+   * that write the robot's clock, WiFi country code and config file, and it is not
+   * yet known which (if any) of them enable actuation after a reboot. When a
+   * `--swv2-stick` run reads still on a freshly rebooted robot, this is the switch
+   * to try — see NOTES/14 §1.9 and the skip list below.
+   */
+  connectReplay?: boolean;
   /** piggyback the app's idle stick frame on every Nth ack */
   pollFrames?: number;
   /**
@@ -138,6 +149,25 @@ export interface SwV2State {
  * hdvt holds a stick state that expires, so an idle stream is part of the protocol.
  */
 const AT_REST: StickChannels = {};
+
+/**
+ * Connect frames the gateway will not replay, keyed `set/id`, with the reason.
+ *
+ * The table is capture data and says what the app sent; this list is a decision
+ * about what is safe for a third-party client to send into someone's robot. It
+ * stays separate from the generated table on purpose: regenerating the table from
+ * a new capture must never silently add a clock write.
+ */
+export const CONNECT_SKIP: Readonly<Record<string, string>> = {
+  '02/54': 'writes the camera clock from the phone’s wall time',
+  '07/30': 'sets the WiFi country code — regulatory, and wrong values de-band the radio',
+  '00/32': 'ATIVATE_CONFIG to the media host: config-file side effects',
+  '3f/a3': 'SCRIPT_CTRL with a 33-byte body — starts script machinery',
+  '3f/b3': 'PLAY_SOUND_TASK — makes the robot beep',
+  '3f/19': 'to receiver 0x03, unnamed in the SDK — unknown effect',
+  '02/34': 'SET_ZOOM_PARAM — moves the camera lens',
+  '0a/a3': 'ENABLE_SDK_FUNC to 0xf1 — toggles the on-robot SDK service',
+};
 
 export class SwV2Link extends EventEmitter {
   private readonly port: number;
@@ -278,6 +308,7 @@ export class SwV2Link extends EventEmitter {
         + `${this.stickIdleHz} Hz at rest, mask ${this.stickMask} (the actuation gate)`);
     }
     if (this.opts.armMedia) this.armMedia();
+    if (this.opts.connectReplay) this.replayConnectSetup();
   }
 
   private sendManage(): void {
@@ -306,6 +337,43 @@ export class SwV2Link extends EventEmitter {
       this.send(s.request(cmdSet, cmdId, payload,
         { receiver: 0x28, reliable: true, linkId: SWV2_LINK_ALT, cmdType: V2_CMD_TYPE.REQ_ACK }));
     }
+  }
+
+  /**
+   * Replay the app's connect sequence, in capture order, on this session's own
+   * counters. Every frame in the table rode the reliable channel, which is the
+   * only channel the robot acks on (§9), so `reliable` is taken from the frame
+   * rather than assumed.
+   *
+   * This is deliberately not part of `start()`: it is an experiment, not a
+   * handshake. Whether any of these frames carry an actuation enable that a reboot
+   * clears is still open (NOTES/14 §1.9), and a replay that is not needed is just
+   * 488 bytes of someone else's session — including a clock write — sent into a
+   * robot we do not own.
+   */
+  private replayConnectSetup(): void {
+    const s = this.session;
+    if (!s) return;
+    let sent = 0;
+    let skipped = 0;
+    for (const f of CONNECT_SETUP) {
+      const key = `${f.cmdSet.toString(16).padStart(2, '0')}/`
+        + `${f.cmdId.toString(16).padStart(2, '0')}`;
+      const why = CONNECT_SKIP[key];
+      if (why) {
+        skipped++;
+        this.log('info', `connect replay skip ${key} ${f.name || '(unnamed)'}: ${why}`);
+        continue;
+      }
+      this.send(s.request(f.cmdSet, f.cmdId, Buffer.from(f.payload, 'hex'), {
+        receiver: f.receiver,
+        cmdType: f.cmdType,
+        reliable: f.pktType === SWV2_TYPE.P2R_RELIABLE,
+      }));
+      sent++;
+    }
+    this.log('info', `connect replay: ${sent} frames sent, ${skipped} skipped `
+      + `(table ${CONNECT_SETUP.length}, sha ${CONNECT_SETUP_SHA.slice(0, 12)})`);
   }
 
   private send(bytes: Uint8Array): void {

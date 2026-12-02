@@ -26,6 +26,7 @@ import {
   SWV2_TYPE,
   SWV2_WINDOW,
   buildControl,
+  buildReliable,
   buildStream,
   decodeV2All,
   encodeV2,
@@ -83,6 +84,22 @@ export class MockSwV2Robot {
   lastStick: StickFrame | null = null;
   readonly stickSenders = new Set<number>();
   readonly stickReceivers = new Set<number>();
+  /**
+   * Every DUML frame the client sent us, with the sw_v2 packet type it rode.
+   * Recorded because the ack rule is a wire fact we measured (§1.10, §9): a frame
+   * sent on type 4 is never answered, so a replay that "works" against a mock that
+   * ignores the type is not proven to work against the robot.
+   */
+  readonly requests: {
+    pktType: number; cmdType: number; cmdSet: number; cmdId: number;
+    sender: number; receiver: number; payload: string;
+  }[] = [];
+  /** reliable-channel counters, so our type-3 replies sit in the right window */
+  private relSeq = 0x100;
+  private relPrev = 0xff;
+  private relCtr = 1;
+  /** type-3 acks we sent, one per reliable request */
+  reliableAcks = 0;
   /** the robot's own control-channel slots, which a naive client copies verbatim */
   readonly robotChannels: Channel[] = [
     { tx: 0x1234, rx: 0x1234, nak: 0 },
@@ -120,20 +137,51 @@ export class MockSwV2Robot {
           this.pump();
           return;
         }
+        if (p.type === SWV2_TYPE.P2R_RELIABLE) {
+          // The reliable channel: this is the only place the robot answers, and the
+          // reply's cmd_type is the request's with bit 7 set (§9).
+          const frames = decodeV2All(p.frames ?? new Uint8Array(0));
+          for (const f of frames) {
+            this.requests.push({
+              pktType: p.type, cmdType: f.cmdType, cmdSet: f.cmdSet, cmdId: f.cmdId,
+              sender: f.sender, receiver: f.receiver,
+              payload: Buffer.from(f.payload).toString('hex'),
+            });
+            const ack = encodeV2({
+              sender: f.receiver, receiver: f.sender, seq: f.seq,
+              cmdType: f.cmdType | 0x80, cmdSet: f.cmdSet, cmdId: f.cmdId,
+              payload: new Uint8Array([0]),
+            });
+            this.send(buildReliable(seqField(this.relSeq), seqField(this.relPrev),
+              this.relCtr & 0xffff, ack, SWV2_TYPE.R2P_RELIABLE, SWV2_LINK));
+            this.relPrev = this.relSeq;
+            this.relSeq = (this.relSeq + 1) & 0x1fff;
+            this.relCtr = (this.relCtr + 1) & 0xffff;
+            this.reliableAcks++;
+          }
+          return;
+        }
         if (p.type === SWV2_TYPE.P2R_CONTROL) {
           this.acks++;
           // A stick frame rides a type-4 packet too — that is the protocol, the
           // actuation frame doubles as the ack — so read it here rather than
           // treating every type-4 as a bare ack.
           for (const f of decodeV2All(p.frames ?? new Uint8Array(0))) {
-            if (f.cmdSet !== STICK_CMD_SET || f.cmdId !== STICK_CMD_ID) continue;
-            const st = stickUnpack(f.payload);
-            if (!st) continue;
-            this.stickFrames++;
-            this.stickSenders.add(f.sender);
-            this.stickReceivers.add(f.receiver);
-            this.lastStick = st;
-            if (st.mask === 0) this.atRestFrames++;
+            if (f.cmdSet === STICK_CMD_SET && f.cmdId === STICK_CMD_ID) {
+              const st = stickUnpack(f.payload);
+              if (!st) continue;
+              this.stickFrames++;
+              this.stickSenders.add(f.sender);
+              this.stickReceivers.add(f.receiver);
+              this.lastStick = st;
+              if (st.mask === 0) this.atRestFrames++;
+              continue;
+            }
+            this.requests.push({
+              pktType: p.type, cmdType: f.cmdType, cmdSet: f.cmdSet, cmdId: f.cmdId,
+              sender: f.sender, receiver: f.receiver,
+              payload: Buffer.from(f.payload).toString('hex'),
+            });
           }
           const field = p.channels?.[0]?.tx ?? -1;
           // Read the ack in our own counter space: the nearest value to our last

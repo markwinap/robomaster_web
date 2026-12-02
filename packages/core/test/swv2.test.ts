@@ -35,7 +35,9 @@ import {
   sticksFromVector,
   xor8,
 } from '../src/swv2.ts';
+import { CONNECT_SETUP, CONNECT_SETUP_SHA } from '../src/connect_setup.ts';
 import { AnnexBParser } from '../src/nal.ts';
+import { createHash } from 'node:crypto';
 
 /**
  * Every vector below is a byte-for-byte copy of a packet captured on UDP 10607
@@ -528,4 +530,40 @@ test('the 11-byte DATA_ANALYSIS push is not a motion report', () => {
   // Same command id, different subscription. Its content is not characterised,
   // so the decoder must refuse rather than invent fields.
   assert.equal(decodeDataAnalysis(Buffer.from('000a6dfcf8000700f10002', 'hex')), null);
+});
+
+test('connect setup table matches the C port byte for byte', () => {
+  // The table is generated from a capture of the official app, so both ports can
+  // drift from each other only by regenerating one and not the other. The digest
+  // is over the canonical text in tools/gen_connect_setup.py, which includes the
+  // sw_v2 packet type each frame rode -- the frame alone does not say whether the
+  // robot will ever ack it.
+  assert.equal(CONNECT_SETUP.length, 36);
+  assert.equal(CONNECT_SETUP.reduce((n, f) => n + (f.payload.length / 2), 0), 488);
+  assert.equal(
+    CONNECT_SETUP_SHA,
+    'e654df4373dbdf0f60b699dda74d84f438acedad4220b87ab14bdb7ed0bd9a23',
+  );
+  // Re-derive the digest from the table itself, so a hand-edit of the table cannot
+  // keep the old constant and pass.
+  const text = CONNECT_SETUP.map((f) =>
+    `pkt=${f.pktType.toString(16).padStart(2, '0')} ` +
+    `${f.cmdType.toString(16).padStart(2, '0')} ` +
+    `${f.cmdSet.toString(16).padStart(2, '0')}/${f.cmdId.toString(16).padStart(2, '0')} ` +
+    `dst=${f.receiver.toString(16).padStart(2, '0')} pay=${f.payload}`
+  ).join('\n') + '\n';
+  assert.equal(createHash('sha256').update(text).digest('hex'), CONNECT_SETUP_SHA);
+  // Every connect frame the app sent rode the reliable channel. This is the fact
+  // that makes the replay work: a type-4 copy of the same frame is never acked.
+  assert.deepEqual([...new Set(CONNECT_SETUP.map((f) => f.pktType))],
+                   [SWV2_TYPE.P2R_RELIABLE]);
+  // The two frames that arm the telemetry pushes, spelled out because NOTES/14 §1.10
+  // depends on them: msg_id 1 (5 uuids, 1 Hz, the 62-byte motion report) and
+  // msg_id 0x0a (1 uuid, 10 Hz, the 11-byte push).
+  const addMsg = CONNECT_SETUP.filter((f) => f.cmdSet === 0x48 && f.cmdId === 0x03);
+  assert.equal(addMsg.length, 2);
+  assert.equal(Buffer.from(addMsg[0].payload, 'hex').readUInt8(1), 0x01);
+  assert.equal(Buffer.from(addMsg[1].payload, 'hex').readUInt8(1), 0x0a);
+  assert.equal(Buffer.from(addMsg[1].payload, 'hex').readUInt16LE(
+    addMsg[1].payload.length / 2 - 2), 10);
 });

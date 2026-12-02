@@ -152,6 +152,7 @@ const gateway = startGateway({
     enable: swV2,
     ackHz: Number(arg('swv2-ack', '10')),
     armMedia: flag('swv2-arm'),
+    connectReplay: flag('swv2-connect'),
     drive: !flag('no-swv2-drive'),
     stickHz: Number(arg('swv2-stick-hz', '50')),
     stickScale: {

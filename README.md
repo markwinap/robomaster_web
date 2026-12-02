@@ -131,6 +131,7 @@ npm run start -- --robot 192.168.1.172 --conn sta --bridge --swv2
 | `--swv2` | take video + `40/48` telemetry from UDP 10607, and drive the robot there when no SDK session is up |
 | `--swv2-ack <hz>` | ack rate, 2–20, default 10 — **this is the bandwidth throttle**: 1 Hz ≈ 1.0 Mbit/s, 10 Hz ≈ 2.0 Mbit/s, both at 25 fps |
 | `--swv2-arm` | also open the app's second link (`0x71ec`) and arm the media host, which returns the `c0/00` camera capability report (model `W0607_1860AC01`); not needed for video |
+| `--swv2-connect` | replay the official app's connect sequence (generated `CONNECT_SETUP` table, 36 frames) after the manage ack. Experimental: it is the candidate for what enables actuation after a reboot. Frames that write the clock, WiFi country code, config file, sound, zoom or the SDK service are skipped — see `CONNECT_SKIP` |
 | `--swv2-frames` | relay the raw DUML v2 frames to the browser for debugging |
 | `--no-swv2-drive` | keep the stick stream off: camera only, actuation left to the SDK path |
 | `--swv2-stick-hz <hz>` | stick frame rate while driving, default 50 — the app's own rate. `dji_hdvt_uav` holds an expiring stick state, so a slow send reads as neutral |
