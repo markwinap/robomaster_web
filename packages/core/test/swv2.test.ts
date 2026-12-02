@@ -23,7 +23,9 @@ import {
   buildReliable,
   buildStream,
   decodeDataAnalysis,
+  decodeGimbalPosition,
   decodeV2All,
+  encodeGimbalPosition,
   encodeV2,
   parsePacket,
   seqField,
@@ -33,6 +35,7 @@ import {
   stickUnpack,
   sticksEqual,
   sticksFromVector,
+  type GimbalPosition,
   xor8,
 } from '../src/swv2.ts';
 import { CONNECT_SETUP, CONNECT_SETUP_SHA } from '../src/connect_setup.ts';
@@ -526,10 +529,65 @@ test('the captured 62-byte DATA_ANALYSIS push decodes as position + velocity', (
   assert.equal(view.getFloat32(58, true), 0);
 });
 
-test('the 11-byte DATA_ANALYSIS push is not a motion report', () => {
-  // Same command id, different subscription. Its content is not characterised,
-  // so the decoder must refuse rather than invent fields.
-  assert.equal(decodeDataAnalysis(Buffer.from('000a6dfcf8000700f10002', 'hex')), null);
+test('the 11-byte DATA_ANALYSIS push is a gimbal_pos report, not a motion report', () => {
+  // Same command id, different subscription. It was 'not characterised' until the
+  // on-robot SDK's own field order plus our own driving pinned it (NOTES/14 §1.10).
+  const pay = Buffer.from('000a6dfcf8000700f10002', 'hex');
+  assert.equal(decodeDataAnalysis(pay), null);
+  const g = decodeGimbalPosition(pay)!;
+  const near = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-9, `${a} vs ${b}`);
+  near(g.yawGround, -91.5);
+  near(g.pitchCur, 24.8);
+  near(g.yawCur, 0.7);
+  near(g.pitchGround, 24.1);
+  assert.equal(g.flags, 2);
+});
+
+test('gimbal_pos decodes the angles a real drive produced, at 10 Hz scale', () => {
+  const near = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-9, `${a} vs ${b}`);
+  // At rest (dji_robomaster_re tel_idle.pcap): the robot sits level.
+  const rest = decodeGimbalPosition(Buffer.from('000a060000000000f6ff02', 'hex'))!;
+  near(rest.yawGround, 0.6);
+  near(rest.pitchCur, 0);
+  near(rest.yawCur, 0);
+  near(rest.pitchGround, -1);
+  // Mid-drive, before the gimbal command lands (calib.pcap): the chassis has been
+  // turned 71.9 deg and the gimbal is pitched down.
+  const before = decodeGimbalPosition(Buffer.from('000acf0277fff5ff71ff02', 'hex'))!;
+  near(before.yawGround, 71.9);
+  near(before.pitchCur, -13.7);
+  near(before.pitchGround, -14.3);
+  // 0.3 s later, with ch4 held: pitch_cur has swung to +36.6 deg and pitch_ground
+  // follows it, which is the causal link that names these fields.
+  const after = decodeGimbalPosition(Buffer.from('000aa3026e01d9ff620100', 'hex'))!;
+  near(after.pitchCur, 36.6);
+  near(after.pitchGround, 35.4);
+  near(after.yawGround, 67.5);
+  near(after.yawCur, -3.9);
+  // A 62-byte motion push is not a gimbal report, and a short frame is neither.
+  assert.equal(decodeGimbalPosition(Buffer.from('0001b52ee500aefcffff5200', 'hex')), null);
+  assert.equal(decodeGimbalPosition(Buffer.from('000a0600', 'hex')), null);
+});
+
+test('encodeGimbalPosition round-trips every angle the robot reports', () => {
+  const cases: GimbalPosition[] = [
+    { yawGround: 0, pitchCur: 0, yawCur: 0, pitchGround: 0, flags: 0 },
+    { yawGround: -172.0, pitchCur: 36.6, yawCur: -230.6, pitchGround: 35.5, flags: 2 },
+    { yawGround: 169.2, pitchCur: -19.7, yawCur: 242.5, pitchGround: -21.3, flags: 0 },
+  ];
+  for (const g of cases) {
+    const back = decodeGimbalPosition(encodeGimbalPosition(g))!;
+    assert.equal(back.flags, g.flags);
+    // Compared field by field with a tolerance, not deepEqual: 0.1 deg is not
+    // exact in binary, so -230.6 comes back as -230.60000000000002.
+    for (const k of ['yawGround', 'pitchCur', 'yawCur', 'pitchGround'] as const) {
+      assert.ok(Math.abs(back[k] - g[k]) < 1e-9, `${k}: ${back[k]} vs ${g[k]}`);
+    }
+  }
+  // 0.1 deg resolution: the wire cannot carry more, so a finer input is rounded.
+  const fine = decodeGimbalPosition(encodeGimbalPosition(
+    { yawGround: 0.04, pitchCur: 0, yawCur: 0, pitchGround: 0, flags: 0 }))!;
+  assert.equal(fine.yawGround, 0);
 });
 
 test('connect setup table matches the C port byte for byte', () => {

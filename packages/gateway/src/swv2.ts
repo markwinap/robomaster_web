@@ -55,12 +55,14 @@ import {
   V2_CMD_TYPE,
   buildManage,
   decodeDataAnalysis,
+  decodeGimbalPosition,
   decodeV2All,
   isV2Ack,
   parsePacket,
   seqField,
   sticksEqual,
   sticksFromVector,
+  type GimbalPosition,
   type MotionReport,
   type MotionVector,
   type StickChannels,
@@ -225,6 +227,16 @@ export class SwV2Link extends EventEmitter {
    * 62-byte push. `dji_robomaster_re/NOTES/14_raw_protocol_spec.md` §1.10.
    */
   motion: MotionReport | null = null;
+
+  /**
+   * Last 48/08 `gimbal_pos` push — four angles in degrees, arriving at 10 Hz.
+   * Unlike the motion report this is fast enough to close a loop with, and it
+   * is the only feedback on the gimbal axes. Null until the first 11-byte push;
+   * `gimbalTotal` is the health signal, since a session that receives nothing
+   * has no evidence either way (§1.10).
+   */
+  gimbal: GimbalPosition | null = null;
+  gimbalTotal = 0;
 
   constructor(opts: SwV2Options) {
     super();
@@ -550,13 +562,20 @@ export class SwV2Link extends EventEmitter {
           this.log('info', `camera capability: ${model}`);
         }
       }
-      // VIRTUAL_BUS/DATA_ANALYSIS: the 62-byte motion push. The 11-byte push on
-      // the same id is a different subscription and stays undecoded.
+      // VIRTUAL_BUS/DATA_ANALYSIS carries two different subscriptions under the
+      // same command id, told apart by payload length and msg_id: the 62-byte
+      // motion report at 1 Hz and the 11-byte gimbal_pos at 10 Hz.
       if (f.cmdSet === 0x48 && f.cmdId === 0x08) {
         const m = decodeDataAnalysis(f.payload);
         if (m) {
           this.motion = m;
           this.emit('motion', m);
+        }
+        const g = decodeGimbalPosition(f.payload);
+        if (g) {
+          this.gimbal = g;
+          this.gimbalTotal++;
+          this.emit('gimbal', g);
         }
       }
       this.emit('duml', {

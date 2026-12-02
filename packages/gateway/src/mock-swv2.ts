@@ -29,11 +29,13 @@ import {
   buildReliable,
   buildStream,
   decodeV2All,
+  encodeGimbalPosition,
   encodeV2,
   parsePacket,
   seqField,
   stickUnpack,
   type Channel,
+  type GimbalPosition,
   type StickFrame,
 } from '@rmw/core';
 
@@ -239,6 +241,20 @@ export class MockSwV2Robot {
    * 1 Hz. The payload is the 62-byte body behind the v2 header, cmd_id excluded.
    */
   pushMotion(payload: Uint8Array): void {
+    this.pushDataAnalysis(payload);
+  }
+
+  /**
+   * Push a real 48/08 `gimbal_pos` report the way the robot does at 10 Hz: same
+   * command id, 11-byte body, `msg_id` 0x0a. The robot sends both subscriptions
+   * without the client ever subscribing, so a client that ignores this one is
+   * ignoring the only fast feedback on the wire.
+   */
+  pushGimbal(g: GimbalPosition): void {
+    this.pushDataAnalysis(encodeGimbalPosition(g));
+  }
+
+  private pushDataAnalysis(payload: Uint8Array): void {
     const frame = encodeV2({
       sender: 9, receiver: 2, seq: 0, cmdType: 0x00, cmdSet: 0x48, cmdId: 0x08, payload,
     });

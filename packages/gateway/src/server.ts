@@ -10,7 +10,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
-import { audBoundary, ParameterSetTracker } from '@rmw/core';
+import { audBoundary, ParameterSetTracker, type GimbalPosition, type MotionReport } from '@rmw/core';
 import { RobotLink, type RobotLinkOptions } from './robot.ts';
 import { SwV2Link, type SwV2Options } from './swv2.ts';
 import { SEED_ANNEXB, SEED_TAIL } from './seed.ts';
@@ -239,6 +239,14 @@ export function startGateway(opts: GatewayOptions) {
           hex: Buffer.from(d.frame.payload).toString('hex'),
         }));
     }
+    // The two 48/08 pushes are the only feedback a keyless 10607 session gets, so
+    // they go out on the same telemetry channel the SDK path uses. Distinct
+    // subjects rather than reusing `gimbalPos`/`velocity`: the field names differ,
+    // and a HUD reading the wrong shape shows NaN, which is worse than nothing.
+    media.on('motion', (m: MotionReport) =>
+      broadcastJson({ t: 'telemetry', subject: 'swv2_motion', data: m, ts: Date.now() }));
+    media.on('gimbal', (g: GimbalPosition) =>
+      broadcastJson({ t: 'telemetry', subject: 'swv2_gimbal', data: g, ts: Date.now() }));
   }
 
   wss.on('connection', (ws) => {

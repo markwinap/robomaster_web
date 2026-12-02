@@ -690,7 +690,11 @@ export function sticksEqual(a: StickChannels, b: StickChannels): boolean {
  * excluded. See `dji_robomaster_re/NOTES/14_raw_protocol_spec.md` §1.10.
  */
 export const DATA_ANALYSIS_MOTION_LEN = 62;
-export const DATA_ANALYSIS_SHORT_LEN = 11;
+/**
+ * The other `48/08` subscription: `gimbal_pos`, 11 bytes, arriving at 10 Hz.
+ * Same command id, different `msg_id` — see `decodeGimbalPosition`.
+ */
+export const DATA_ANALYSIS_GIMBAL_LEN = 11;
 
 export interface MotionReport {
   /** subscription mode / message handle echoed by the push header */
@@ -716,6 +720,67 @@ export function decodeDataAnalysis(payload: Uint8Array): MotionReport | null {
     velocityGround: { x: f32(38), y: f32(42) },
     velocityBody: { x: f32(50), y: f32(54) },
   };
+}
+
+/**
+ * `gimbal_pos`, the other thing that rides `48/08`: 11 bytes, `u8 sub_mode=0`,
+ * `u8 msg_id=0x0a`, then four `i16` LE angles at 0.1° and a flags byte. Field
+ * order is the on-robot SDK's own (`rm_ctrl.py:4276-4277`), and it is VERIFIED
+ * causally: driving `ch4` moved `pitchCur` from -13.7° to +36.6° in ~0.3 s while
+ * `pitchGround` tracked it and `yawGround` held.
+ *
+ * This is the feedback worth closing a loop with. The 62-byte motion report
+ * arrives at 1 Hz, so a 2 s calibration phase is two samples; this arrives at
+ * 10 Hz, so the same phase is twenty — and it is gimbal angle, which is what
+ * `ch4` commands directly. The robot sends it unprompted; nothing has to
+ * subscribe (NOTES/14 §1.10).
+ *
+ * `flags` stays raw on purpose. Only 0 and 2 have ever been seen and they toggle
+ * at push rate, so the `(return_center<<2)|option_mode` reading in NOTES/14 §7
+ * is **unconfirmed** — do not branch on it.
+ */
+export interface GimbalPosition {
+  /** Chassis yaw in the ground frame, degrees. Tracks the chassis, not the gimbal. */
+  yawGround: number;
+  /** Gimbal pitch in the chassis frame, degrees. What `ch4` commands. */
+  pitchCur: number;
+  /** Gimbal yaw in the chassis frame, degrees. */
+  yawCur: number;
+  /** Gimbal pitch in the ground frame, degrees. */
+  pitchGround: number;
+  flags: number;
+}
+
+const GIMBAL_ANGLE_SCALE = 1 / 10;
+
+export function decodeGimbalPosition(payload: Uint8Array): GimbalPosition | null {
+  if (payload.length < DATA_ANALYSIS_GIMBAL_LEN) return null;
+  if (payload[0] !== 0x00 || payload[1] !== 0x0a) return null;
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const deg = (off: number) => view.getInt16(off, true) * GIMBAL_ANGLE_SCALE;
+  return {
+    yawGround: deg(2),
+    pitchCur: deg(4),
+    yawCur: deg(6),
+    pitchGround: deg(8),
+    flags: payload[10]!,
+  };
+}
+
+/** Encode a `gimbal_pos` body — the mock robot uses it to exercise the decoder. */
+export function encodeGimbalPosition(g: GimbalPosition): Uint8Array {
+  const out = new Uint8Array(DATA_ANALYSIS_GIMBAL_LEN);
+  out[0] = 0x00;
+  out[1] = 0x0a;
+  const view = new DataView(out.buffer);
+  const put = (off: number, deg: number) =>
+    view.setInt16(off, Math.round(deg / GIMBAL_ANGLE_SCALE), true);
+  put(2, g.yawGround);
+  put(4, g.pitchCur);
+  put(6, g.yawCur);
+  put(8, g.pitchGround);
+  out[10] = g.flags & 0xff;
+  return out;
 }
 
 /**

@@ -479,6 +479,13 @@ And for control on that same carrier:
   effective cadence while driving is `ackHz + stickHz`
 - **the stick state expires**, so ~50 Hz while driving and ~11 Hz at rest, and
   `stop()` sends an explicit at-rest frame instead of trusting silence
+- **two telemetry subscriptions share `48/08`**, told apart by `msg_id` and length:
+  the 62-byte motion report (position m, velocity m/s) at **1 Hz**, and the 11-byte
+  `gimbal_pos` (four angles at 0.1°) at **10 Hz**. The robot sends both without being
+  asked. The 1 Hz report is too slow to close a loop but fine to confirm a phase
+  moved the robot; the 10 Hz one is the only fast feedback on this transport and it
+  is the angle `ch4` commands, so it is what a gimbal calibration is read off. The
+  HUD shows both as `swv2_motion` / `swv2_gimbal`
 - **the codec clamps, the research tool wraps.** Offsets beyond ±660 are clamped
   here; `sw_v2_client.py` wraps them into the 11-bit field instead. The golden
   vectors deliberately contain only in-travel cases and the divergence is pinned

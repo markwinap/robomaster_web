@@ -52,6 +52,15 @@ function renderHud(): void {
   if (b) lines.push(`battery ${b.percent}%  ${(b.temperature / 10).toFixed(1)}°C`);
   const t = telemetry.tof;
   if (t) lines.push(`tof ${t.sensors.map((s: any) => `${(s.distanceMm / 100).toFixed(2)}m`).join(' · ')}`);
+  // The 10607 session's own feedback, when the gateway is driving over UDP 10607.
+  // `swv2_gimbal` is the 10 Hz push — the only fast telemetry on that transport —
+  // so it is what a stick-travel calibration is actually read from.
+  const gm = telemetry.swv2_gimbal;
+  if (gm) lines.push(`10607 gimbal pitch ${gm.pitchCur.toFixed(1)}°  yaw ${gm.yawCur.toFixed(1)}°  `
+    + `chassis ${gm.yawGround.toFixed(1)}°`);
+  const sm = telemetry.swv2_motion;
+  if (sm) lines.push(`10607 pos ${sm.position.x.toFixed(2)}, ${sm.position.y.toFixed(2)} m  `
+    + `vel ${sm.velocityGround.x.toFixed(2)}, ${sm.velocityGround.y.toFixed(2)} m/s`);
   lines.push(`${video.framesDecoded} frames${video.gaps ? ` · ${video.gaps} gap(s)` : ''}`
     + `${video.decodeErrors ? ` · ${video.decodeErrors} decoder error(s)` : ''}`
     + `${video.seedsRequested ? ` · ${video.seedsRequested} seed(s) requested` : ''}`

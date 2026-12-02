@@ -398,11 +398,20 @@ test('the link decodes the robot’s 48/08 motion push into position and velocit
   near(seen[0]!.position.x, -0.1358);
   assert.ok(link.motion, 'the link keeps the last report for a HUD');
   near(link.motion!.velocityBody.y, -0.0005);
-  // Same command id, 11-byte payload: a different subscription, and not motion.
-  // If this decoded, a HUD would invent position out of an uncharacterised frame.
+  // Same command id, 11-byte payload: the gimbal_pos subscription, at 10 Hz.
+  // It must not decode as motion — a HUD that let it would invent position out
+  // of angles — and it must decode as gimbal feedback.
   robot.pushMotion(unhex('000a6dfcf8000700f10002'));
   await wait(150);
   assert.equal(seen.length, 1, 'the short push must not decode as motion');
+  assert.ok(link.gimbal, 'the short push decodes as gimbal_pos');
+  assert.ok(Math.abs(link.gimbal!.pitchCur - 24.8) < 1e-9, `${link.gimbal!.pitchCur}`);
+  assert.equal(link.gimbalTotal, 1);
+  robot.pushGimbal({ yawGround: -17.2, pitchCur: 36.6, yawCur: -3.9, pitchGround: 35.4, flags: 0 });
+  await wait(150);
+  assert.equal(link.gimbalTotal, 2);
+  assert.ok(Math.abs(link.gimbal!.yawGround + 17.2) < 1e-9, `${link.gimbal!.yawGround}`);
+  assert.equal(seen.length, 1, 'a gimbal push is not a motion report');
 });
 
 test('--swv2-connect replays the app sequence on the reliable channel only', async (t) => {

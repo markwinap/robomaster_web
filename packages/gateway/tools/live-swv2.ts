@@ -17,16 +17,18 @@
  * payload hex, which is the same string `sw_v2_client.py --drive` prints, so the
  * two can be compared byte for byte.
  *
- * Each phase also prints what the robot reported back: the 62-byte
- * VIRTUAL_BUS/DATA_ANALYSIS push carries position (m) and velocity (m/s), decoded
- * in `@rmw/core`. That report arrives at **1 Hz**, the frequency the subscription
- * asks for, so `--hold 4` or more is what makes the numbers worth reading; at 2 s
- * a phase holds ~2 samples. Judge the result by what the robot does during the
- * announced phase and nothing afterwards — the velocity estimate keeps drifting
- * for seconds after a stop, so peak values across a whole run say nothing.
+ * Each phase also prints what the robot reported back. Two subscriptions ride
+ * `48/08`: the 62-byte motion push carries position (m) and velocity (m/s) at
+ * **1 Hz**, the frequency its subscription asks for, so `--hold 4` or more is what
+ * makes those numbers worth reading — at 2 s a phase holds ~2 samples. The 11-byte
+ * push is `gimbal_pos` at **10 Hz**, so the same 2 s hold is ~20 angle samples, and
+ * it is the field the pitch phases command directly. Judge the result by what the
+ * robot does during the announced phase and nothing afterwards — the velocity
+ * estimate keeps drifting for seconds after a stop, so peak values across a whole
+ * run say nothing.
  */
 import { createWriteStream } from 'node:fs';
-import { STICK_TRAVEL, stickPack, sticksFromVector, type MotionReport, type MotionVector } from '@rmw/core';
+import { STICK_TRAVEL, stickPack, sticksFromVector, type GimbalPosition, type MotionReport, type MotionVector } from '@rmw/core';
 import { SwV2Link } from '../src/swv2.ts';
 
 const argv = process.argv.slice(2);
@@ -95,11 +97,17 @@ if (flag('drive')) {
   // enough to fit a gain. Pass --hold 4 or more when the numbers are the point.
   const motion: MotionReport[] = [];
   link.on('motion', (m: MotionReport) => motion.push(m));
+  // The 11-byte 48/08 push is gimbal_pos at 10 Hz, so a 2 s hold is ~20 angle
+  // samples instead of ~2. It is the only fast feedback on the wire, and the
+  // pitch phases below are judged by it, not by the 1 Hz position estimate.
+  const gimbal: GimbalPosition[] = [];
+  link.on('gimbal', (g: GimbalPosition) => gimbal.push(g));
   const f2 = (n: number) => n.toFixed(2);
   let i = 0;
   for (const [label, v] of phases) {
     const ch = sticksFromVector(v, SCALE);
     const from = motion.length;
+    const gFrom = gimbal.length;
     process.stdout.write('\x07'); // bell: the phase boundary should be obvious without watching the terminal
     console.log(`>>> ${++i}/${phases.length}  ${label.padEnd(12)} ${HOLD}s   `
       + `ch ${Object.entries(ch).map(([k, n]) => `${k}=${n}`).join(' ') || 'centred'}   `
@@ -121,6 +129,19 @@ if (flag('drive')) {
     console.log(`      48/08 x${win.length}  pos Δ ${f2(last.position.x - first.position.x)} `
       + `${f2(last.position.y - first.position.y)} m   peak |v| ${f2(peak((m) => m.velocityGround))} m/s `
       + `ground, ${f2(peak((m) => m.velocityBody))} m/s body`);
+    const gwin = gimbal.slice(gFrom);
+    if (gwin.length) {
+      const g1 = gwin[0]!;
+      const g2 = gwin[gwin.length - 1]!;
+      const span = (pick: (g: GimbalPosition) => number) => {
+        const vals = gwin.map(pick);
+        return Math.max(...vals) - Math.min(...vals);
+      };
+      console.log(`      gimbal_pos x${gwin.length}  pitch ${f2(g1.pitchCur)} -> ${f2(g2.pitchCur)} deg `
+        + `(Δ ${f2(g2.pitchCur - g1.pitchCur)}, span ${f2(span((g) => g.pitchCur))})   `
+        + `yaw ${f2(g1.yawCur)} -> ${f2(g2.yawCur)} (span ${f2(span((g) => g.yawCur))})   `
+        + `chassis yaw ${f2(g1.yawGround)} -> ${f2(g2.yawGround)}`);
+    }
   }
   const s = link.stats;
   link.stop();
